@@ -1,0 +1,259 @@
+"""Unit tests for profanity matching, MCF import/export, Movies/TV paths, render planning, and subtitle resync."""
+
+from __future__ import annotations
+
+from cleanflix.config import Settings
+from cleanflix.detect.audio import SrtCue
+from cleanflix.mcf import export_mcf, import_mcf_entries
+from cleanflix.media_io import compute_clean_output_path, media_item_from_path
+from cleanflix.models import (
+    AudioHit,
+    FilterManifest,
+    FilterProfile,
+    MediaItem,
+    MediaKind,
+    ProfanityCategory,
+    SkipInterval,
+    UserOverride,
+    VisualCategory,
+    VisualInterval,
+)
+from cleanflix.profanity import ProfanityMatcher
+from cleanflix.render.plan import compile_render_plan
+from cleanflix.render.subtitles import map_time_after_skips, transform_subtitles
+
+
+def test_profanity_matcher_phrases_and_custom_lists() -> None:
+    matcher = ProfanityMatcher(custom_block_words=["frickin"], custom_allow_words=["damn"])
+    words = ["Oh", "my", "god,", "that", "fucking", "damn", "frickin", "mess!"]
+    matches = matcher.match_tokens(words)
+    terms = [(m.matched_term, m.category) for m in matches]
+    assert ("oh my god", ProfanityCategory.BLASPHEMY) in terms
+    assert ("fucking", ProfanityCategory.F_WORD) in terms
+    assert ("frickin", ProfanityCategory.CUSTOM) in terms
+    # "damn" was explicitly allowed
+    assert all(t != "damn" for t, _ in terms)
+
+
+def test_movie_and_tv_output_paths() -> None:
+    settings = Settings(
+        movies_clean_root="/media/Movies-Clean",
+        tv_clean_root="/media/TV-Clean",
+        plex_edition_name="Clean",
+    )
+    movie = media_item_from_path("/media/Movies/22 Jump Street (2014)/22 Jump Street (2014) Bluray-2160p.mp4")
+    assert movie.kind == MediaKind.MOVIE
+    assert movie.title == "22 Jump Street"
+    assert movie.year == 2014
+    assert compute_clean_output_path(movie, settings) == (
+        "/media/Movies-Clean/22 Jump Street (2014) {edition-Clean}/22 Jump Street (2014) {edition-Clean}.mkv"
+    )
+
+    ep = media_item_from_path(
+        "/media/TV/BLUE EYE SAMURAI (2023)/Season 01/BLUE EYE SAMURAI - S01E01 - Hammerscale.mkv"
+    )
+    assert ep.kind == MediaKind.EPISODE
+    assert ep.show_title == "BLUE EYE SAMURAI"
+    assert ep.season_number == 1
+    assert ep.episode_number == 1
+    assert ep.episode_title == "Hammerscale"
+    assert compute_clean_output_path(ep, settings) == (
+        "/media/TV-Clean/BLUE EYE SAMURAI (2023)/Season 01/BLUE EYE SAMURAI - S01E01 - Hammerscale.mkv"
+    )
+
+
+def test_compile_render_plan_merges_skips_drops_swallowed_mutes_and_honors_overrides() -> None:
+    media = MediaItem(
+        media_id="plex:101",
+        kind=MediaKind.MOVIE,
+        title="Test Film",
+        year=2024,
+        source_path="/tmp/test.mkv",
+        duration_sec=120.0,
+    )
+    manifest = FilterManifest(
+        media=media,
+        visual_intervals=[
+            VisualInterval(
+                id="v1", start_sec=30.0, end_sec=40.0, category=VisualCategory.EXPLICIT_NUDITY, confidence=0.9
+            ),
+            VisualInterval(
+                id="v2", start_sec=41.0, end_sec=48.0, category=VisualCategory.SEX_EXPLICIT, confidence=0.85
+            ),
+            VisualInterval(
+                id="v3",
+                start_sec=70.0,
+                end_sec=75.0,
+                category=VisualCategory.KISSING_PASSIONATE,
+                confidence=0.95,
+            ),
+            VisualInterval(
+                id="v4", start_sec=90.0, end_sec=95.0, category=VisualCategory.PARTIAL_NUDITY, confidence=0.9
+            ),
+        ],
+        audio_hits=[
+            # Outside skipped scenes -> kept as mute
+            AudioHit(
+                id="a1",
+                start_sec=10.0,
+                end_sec=10.4,
+                word="fuck",
+                matched_term="fuck",
+                category=ProfanityCategory.F_WORD,
+                confidence=0.95,
+            ),
+            # Inside skipped scene v1 -> swallowed, must NOT emit mute window
+            AudioHit(
+                id="a2",
+                start_sec=35.0,
+                end_sec=35.5,
+                word="shit",
+                matched_term="shit",
+                category=ProfanityCategory.S_WORD,
+                confidence=0.95,
+            ),
+            # Mild word kept by default profile -> must NOT emit mute
+            AudioHit(
+                id="a3",
+                start_sec=55.0,
+                end_sec=55.3,
+                word="damn",
+                matched_term="damn",
+                category=ProfanityCategory.MILD,
+                confidence=0.9,
+            ),
+            # LLM flagged as benign -> must NOT emit mute
+            AudioHit(
+                id="a4",
+                start_sec=60.0,
+                end_sec=60.4,
+                word="dick",
+                matched_term="dick",
+                category=ProfanityCategory.SEXUAL_LANGUAGE,
+                confidence=0.9,
+                llm_keep_reason="Character name",
+            ),
+            # User override forces filtering a kept word
+            AudioHit(
+                id="a5",
+                start_sec=80.0,
+                end_sec=80.3,
+                word="hell",
+                matched_term="hell",
+                category=ProfanityCategory.MILD,
+                confidence=0.9,
+            ),
+        ],
+        overrides=[
+            UserOverride(target_id="v4", target_type="visual", force_action="keep"),
+            UserOverride(target_id="a5", target_type="audio", force_action="filter"),
+        ],
+    )
+    profile = FilterProfile()
+    plan = compile_render_plan(manifest, profile)
+
+    # v1 and v2 merge (gap 1s <= merge_gap_sec 2.0s); v3 is kissing (KEEP); v4 overridden to KEEP
+    assert len(plan.skip_intervals) == 1
+    sk = plan.skip_intervals[0]
+    assert sk.start_sec == 29.75
+    assert sk.end_sec == 48.25
+    assert plan.keep_segments == [(0.0, 29.75), (48.25, 120.0)]
+
+    # Only a1 and overridden a5 should be muted
+    muted_ids = [m.source_id for m in plan.mute_windows]
+    assert muted_ids == ["a1", "a5"]
+
+
+def test_subtitle_scrub_and_resync() -> None:
+    skips = [
+        SkipInterval(
+            start_sec=10.0, end_sec=20.0, categories=[VisualCategory.EXPLICIT_NUDITY], source_ids=["v1"]
+        )
+    ]
+    assert map_time_after_skips(5.0, skips) == 5.0
+    assert map_time_after_skips(15.0, skips) == 10.0
+    assert map_time_after_skips(25.0, skips) == 15.0
+
+    cues = [
+        SrtCue(start_sec=2.0, end_sec=4.0, text="What the fuck is that?"),
+        SrtCue(start_sec=12.0, end_sec=18.0, text="Inside skipped scene"),
+        SrtCue(start_sec=25.0, end_sec=28.0, text="No shit, Sherlock."),
+    ]
+    profile = FilterProfile()
+    out = transform_subtitles(cues, skips, profile)
+    assert len(out) == 2
+    assert out[0].text == "What the f*** is that?"
+    assert out[0].start_sec == 2.0
+    assert out[1].text == "No s***, Sherlock."
+    assert out[1].start_sec == 15.0
+    assert out[1].end_sec == 18.0
+
+
+def test_mcf_roundtrip_and_offset() -> None:
+    media = MediaItem(
+        media_id="plex:9",
+        kind=MediaKind.EPISODE,
+        title="Pilot",
+        show_title="Test Show",
+        season_number=1,
+        episode_number=1,
+        source_path="/tmp/ep.mkv",
+        duration_sec=300.0,
+    )
+    manifest = FilterManifest(
+        media=media,
+        audio_hits=[
+            AudioHit(
+                id="a1",
+                start_sec=12.5,
+                end_sec=13.0,
+                word="fuck",
+                matched_term="fuck",
+                category=ProfanityCategory.F_WORD,
+            )
+        ],
+        visual_intervals=[
+            VisualInterval(
+                id="v1",
+                start_sec=60.0,
+                end_sec=75.0,
+                category=VisualCategory.SEX_EXPLICIT,
+                vlm_description="Bedroom scene",
+            )
+        ],
+    )
+    exported = export_mcf(manifest)
+    audio_hits, visual_ivs = import_mcf_entries(exported, offset_sec=2.0)
+    assert len(audio_hits) == 1
+    assert audio_hits[0].start_sec == 14.5
+    assert len(visual_ivs) == 1
+    assert visual_ivs[0].start_sec == 62.0
+    assert visual_ivs[0].end_sec == 77.0
+    assert visual_ivs[0].category == VisualCategory.SEX_EXPLICIT
+
+
+def test_ssh_rsh_builder() -> None:
+    from cleanflix.media_io import _rsync_rsh
+
+    s = Settings(ssh_key_path="/tmp/ssh/id_ed25519", ssh_known_hosts_path="/tmp/ssh/known_hosts")
+    rsh = _rsync_rsh(s)
+    assert "-i /tmp/ssh/id_ed25519" in rsh
+    assert "UserKnownHostsFile=/tmp/ssh/known_hosts" in rsh
+    assert "StrictHostKeyChecking=yes" in rsh
+
+
+def test_plex_path_mapping_uses_configured_roots() -> None:
+    from cleanflix.config import Settings
+    from cleanflix.plex_client import PlexClient
+
+    s = Settings(
+        plex_media_root="/plex",
+        host_media_root="/srv/media",
+        movies_source_root="/srv/media/Movies",
+        tv_source_root="/srv/media/TV",
+    )
+    client = PlexClient(s)
+    assert client._map_plex_path_to_host("/plex/Movies/A (2020)/A.mkv") == "/srv/media/Movies/A (2020)/A.mkv"
+    assert client._map_plex_path_to_host("/plex/Other/x.mkv") == "/srv/media/Other/x.mkv"
+    assert client._map_host_path_to_plex("/srv/media/TV-Clean/Show") == "/plex/TV-Clean/Show"
+    assert client._map_host_path_to_plex("/elsewhere/x.mkv") == "/elsewhere/x.mkv"

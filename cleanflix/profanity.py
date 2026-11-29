@@ -1,0 +1,274 @@
+"""Categorized profanity lexicon, word matching, and subtitle scrubbing."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from cleanflix.models import ProfanityCategory
+
+# Default tiered lexicon. Phrases are matched before single tokens.
+# Keep entries lowercase; matching is case-insensitive with word boundaries.
+DEFAULT_LEXICON: dict[ProfanityCategory, tuple[str, ...]] = {
+    ProfanityCategory.F_WORD: (
+        "fuck",
+        "fucks",
+        "fucked",
+        "fucker",
+        "fuckers",
+        "fucking",
+        "fuckin",
+        "motherfucker",
+        "motherfuckers",
+        "motherfucking",
+        "motherfuckin",
+        "clusterfuck",
+        "mindfuck",
+        "dumbfuck",
+        "wtf",
+    ),
+    ProfanityCategory.S_WORD: (
+        "shit",
+        "shits",
+        "shitty",
+        "shitting",
+        "shitted",
+        "shitter",
+        "bullshit",
+        "horseshit",
+        "apeshit",
+        "dipshit",
+        "batshit",
+        "shithead",
+        "shitshow",
+        "shitload",
+    ),
+    ProfanityCategory.SLUR: (
+        "nigger",
+        "niggers",
+        "nigga",
+        "niggas",
+        "faggot",
+        "faggots",
+        "fag",
+        "fags",
+        "retard",
+        "retarded",
+        "retards",
+        "cunt",
+        "cunts",
+        "spic",
+        "chink",
+        "kike",
+    ),
+    ProfanityCategory.BLASPHEMY: (
+        "goddamn",
+        "goddammit",
+        "goddamnit",
+        "god damn",
+        "god dammit",
+        "jesus christ",
+        "jesus fucking christ",
+        "christ almighty",
+        "for christ's sake",
+        "for christs sake",
+        "for god's sake",
+        "oh my god",
+        "oh god",
+    ),
+    ProfanityCategory.SEXUAL_LANGUAGE: (
+        "cock",
+        "cocks",
+        "cocksucker",
+        "cocksucking",
+        "dick",
+        "dicks",
+        "dickhead",
+        "pussy",
+        "pussies",
+        "tits",
+        "titties",
+        "boobs",
+        "blowjob",
+        "handjob",
+        "whore",
+        "whores",
+        "slut",
+        "sluts",
+        "boner",
+        "dildo",
+        "orgasm",
+        "cum",
+        "cumming",
+        "jizz",
+        "twat",
+    ),
+    ProfanityCategory.MILD: (
+        "ass",
+        "asses",
+        "asshole",
+        "assholes",
+        "smartass",
+        "dumbass",
+        "jackass",
+        "badass",
+        "bitch",
+        "bitches",
+        "bitching",
+        "bitchy",
+        "son of a bitch",
+        "bastard",
+        "bastards",
+        "damn",
+        "damned",
+        "dammit",
+        "damnit",
+        "hell",
+        "piss",
+        "pissed",
+        "pissing",
+        "crap",
+        "crappy",
+        "prick",
+        "douche",
+        "douchebag",
+        "skank",
+    ),
+}
+
+# Words that commonly trigger false positives or require context check via LLM
+CONTEXT_SENSITIVE_TERMS = {
+    "ass",
+    "hell",
+    "damn",
+    "cock",
+    "dick",
+    "pussy",
+    "oh god",
+    "oh my god",
+    "jesus christ",
+    "for god's sake",
+    "bitch",
+}
+
+_TOKEN_CLEAN_RE = re.compile(r"[^a-z0-9']+")
+
+
+@dataclass(frozen=True)
+class LexiconMatch:
+    start_idx: int  # Inclusive token index
+    end_idx: int  # Exclusive token index
+    matched_term: str
+    category: ProfanityCategory
+    needs_context_check: bool
+
+
+def normalize_token(word: str) -> str:
+    return _TOKEN_CLEAN_RE.sub("", word.lower()).strip("'")
+
+
+class ProfanityMatcher:
+    """Matches single tokens and multi-word phrases against categorized profanity lists."""
+
+    def __init__(
+        self,
+        custom_block_words: list[str] | None = None,
+        custom_allow_words: list[str] | None = None,
+    ) -> None:
+        allow = {w.strip().lower() for w in (custom_allow_words or []) if w.strip()}
+        self.single_terms: dict[str, ProfanityCategory] = {}
+        self.phrase_terms: dict[tuple[str, ...], ProfanityCategory] = {}
+
+        for cat, terms in DEFAULT_LEXICON.items():
+            for term in terms:
+                t = term.lower().strip()
+                if t in allow:
+                    continue
+                parts = tuple(normalize_token(p) for p in t.split() if normalize_token(p))
+                if len(parts) == 1:
+                    self.single_terms[parts[0]] = cat
+                elif len(parts) > 1:
+                    self.phrase_terms[parts] = cat
+
+        for term in custom_block_words or []:
+            t = term.lower().strip()
+            if not t or t in allow:
+                continue
+            parts = tuple(normalize_token(p) for p in t.split() if normalize_token(p))
+            if len(parts) == 1:
+                self.single_terms[parts[0]] = ProfanityCategory.CUSTOM
+            elif len(parts) > 1:
+                self.phrase_terms[parts] = ProfanityCategory.CUSTOM
+
+        self.max_phrase_len = max((len(p) for p in self.phrase_terms), default=1)
+
+    def match_tokens(self, words: list[str]) -> list[LexiconMatch]:
+        norm = [normalize_token(w) for w in words]
+        matches: list[LexiconMatch] = []
+        i = 0
+        n = len(norm)
+        while i < n:
+            matched = False
+            # Try longest multi-word phrase first
+            for length in range(min(self.max_phrase_len, n - i), 1, -1):
+                span = tuple(norm[i : i + length])
+                cat = self.phrase_terms.get(span)
+                if cat is not None:
+                    term = " ".join(span)
+                    matches.append(
+                        LexiconMatch(
+                            start_idx=i,
+                            end_idx=i + length,
+                            matched_term=term,
+                            category=cat,
+                            needs_context_check=term in CONTEXT_SENSITIVE_TERMS,
+                        )
+                    )
+                    i += length
+                    matched = True
+                    break
+            if matched:
+                continue
+
+            tok = norm[i]
+            cat = self.single_terms.get(tok)
+            if cat is not None:
+                matches.append(
+                    LexiconMatch(
+                        start_idx=i,
+                        end_idx=i + 1,
+                        matched_term=tok,
+                        category=cat,
+                        needs_context_check=tok in CONTEXT_SENSITIVE_TERMS,
+                    )
+                )
+            i += 1
+        return matches
+
+    def scrub_text(self, text: str, active_categories: set[ProfanityCategory]) -> str:
+        """Replace matched profanity in subtitle text with masked characters (e.g. f***)."""
+        if not text or not active_categories:
+            return text
+
+        terms: list[str] = []
+        for term, cat in self.single_terms.items():
+            if cat in active_categories:
+                terms.append(re.escape(term))
+        for parts, cat in self.phrase_terms.items():
+            if cat in active_categories:
+                terms.append(r"\s+".join(re.escape(p) for p in parts))
+
+        if not terms:
+            return text
+
+        # Match longest first so multi-word phrases win over inner tokens
+        terms.sort(key=len, reverse=True)
+        pattern = re.compile(r"\b(" + "|".join(terms) + r")\b", re.IGNORECASE)
+
+        def _mask(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            if len(raw) <= 2:
+                return "*" * len(raw)
+            return raw[0] + ("*" * (len(raw) - 1))
+
+        return pattern.sub(_mask, text)

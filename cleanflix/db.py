@@ -1,0 +1,407 @@
+"""SQLite WAL state store for CleanFlix (profiles, manifests, overrides, and jobs).
+
+Always keep cleanflix.db on local disk (or a node-local volume) — never on NFS.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Iterator
+
+from cleanflix.models import (
+    FilterManifest,
+    FilterProfile,
+    JobRecord,
+    JobStatus,
+    JobType,
+    MediaKind,
+    UserOverride,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS manifests (
+    media_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    clean_output_path TEXT,
+    audio_hit_count INTEGER NOT NULL DEFAULT 0,
+    visual_interval_count INTEGER NOT NULL DEFAULT 0,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    media_id TEXT NOT NULL,
+    media_kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    job_type TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    progress REAL NOT NULL DEFAULT 0.0,
+    stage_message TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    output_path TEXT,
+    force_now INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_logins (
+    hash TEXT PRIMARY KEY,
+    pin_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    expires REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    user_name TEXT NOT NULL,
+    user_avatar TEXT NOT NULL DEFAULT '',
+    expires REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_manifests_kind ON manifests(kind, updated_at DESC);
+"""
+
+
+class CleanFlixDB:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+        # Ensure default profile exists
+        if self.get_profile("default") is None:
+            self.save_profile(FilterProfile())
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ---- Profiles ----
+
+    def list_profiles(self) -> list[FilterProfile]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT data_json FROM profiles ORDER BY id = 'default' DESC, name ASC"
+            ).fetchall()
+        return [FilterProfile.model_validate_json(r["data_json"]) for r in rows]
+
+    def get_profile(self, profile_id: str) -> FilterProfile | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT data_json FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+        return FilterProfile.model_validate_json(row["data_json"]) if row else None
+
+    def save_profile(self, profile: FilterProfile) -> FilterProfile:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO profiles (id, name, data_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at
+                """,
+                (profile.id, profile.name, profile.model_dump_json(), now),
+            )
+        return profile
+
+    def delete_profile(self, profile_id: str) -> bool:
+        if profile_id == "default":
+            raise ValueError("Cannot delete the default profile")
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
+        return cur.rowcount > 0
+
+    # ---- Manifests ----
+
+    def save_manifest(self, manifest: FilterManifest) -> FilterManifest:
+        existing = self.get_manifest(manifest.media.media_id)
+        if existing and existing.overrides and not manifest.overrides:
+            # Preserve prior user overrides on re-detection if target IDs still match
+            valid_ids = {h.id for h in manifest.audio_hits} | {v.id for v in manifest.visual_intervals}
+            manifest.overrides = [ov for ov in existing.overrides if ov.target_id in valid_ids]
+
+        now = datetime.now(UTC)
+        manifest.updated_at = now
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO manifests (
+                    media_id, kind, display_name, source_path, clean_output_path,
+                    audio_hit_count, visual_interval_count, data_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    kind = excluded.kind,
+                    display_name = excluded.display_name,
+                    source_path = excluded.source_path,
+                    clean_output_path = COALESCE(excluded.clean_output_path, manifests.clean_output_path),
+                    audio_hit_count = excluded.audio_hit_count,
+                    visual_interval_count = excluded.visual_interval_count,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    manifest.media.media_id,
+                    manifest.media.kind.value,
+                    manifest.media.display_name,
+                    manifest.media.source_path,
+                    manifest.media.clean_output_path,
+                    len(manifest.audio_hits),
+                    len(manifest.visual_intervals),
+                    manifest.model_dump_json(),
+                    manifest.created_at.isoformat(),
+                    now.isoformat(),
+                ),
+            )
+        return manifest
+
+    def get_manifest(self, media_id: str) -> FilterManifest | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT data_json FROM manifests WHERE media_id = ?", (media_id,)).fetchone()
+        return FilterManifest.model_validate_json(row["data_json"]) if row else None
+
+    def list_manifests(self, kind: MediaKind | None = None) -> list[dict]:
+        query = (
+            "SELECT media_id, kind, display_name, source_path, clean_output_path, "
+            "audio_hit_count, visual_interval_count, created_at, updated_at FROM manifests"
+        )
+        params: tuple = ()
+        if kind is not None:
+            query += " WHERE kind = ?"
+            params = (kind.value,)
+        query += " ORDER BY updated_at DESC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_overrides(self, media_id: str, overrides: list[UserOverride]) -> FilterManifest:
+        manifest = self.get_manifest(media_id)
+        if manifest is None:
+            raise KeyError(f"Manifest not found: {media_id}")
+        manifest.overrides = overrides
+        return self.save_manifest(manifest)
+
+    def mark_clean_output(self, media_id: str, clean_output_path: str) -> None:
+        manifest = self.get_manifest(media_id)
+        if manifest is None:
+            return
+        manifest.media.clean_output_path = clean_output_path
+        self.save_manifest(manifest)
+
+    def invalidate_by_source_path(self, source_path: str) -> int:
+        """Delete stale manifests when Radarr/Sonarr replaces a source file."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM manifests WHERE source_path = ?", (source_path,))
+        return cur.rowcount
+
+    # ---- Jobs ----
+
+    def create_job(self, job: JobRecord, payload: dict | None = None) -> JobRecord:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, media_id, media_kind, display_name, job_type, profile_id,
+                    status, progress, stage_message, error, output_path, force_now,
+                    payload_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.id,
+                    job.media_id,
+                    job.media_kind.value,
+                    job.display_name,
+                    job.job_type.value,
+                    job.profile_id,
+                    job.status.value,
+                    job.progress,
+                    job.stage_message,
+                    job.error,
+                    job.output_path,
+                    1 if job.force_now else 0,
+                    json.dumps(payload or {}),
+                    job.created_at.isoformat(),
+                    job.updated_at.isoformat(),
+                ),
+            )
+        return job
+
+    def _row_to_job(self, r: sqlite3.Row) -> JobRecord:
+        return JobRecord(
+            id=r["id"],
+            media_id=r["media_id"],
+            media_kind=MediaKind(r["media_kind"]),
+            display_name=r["display_name"],
+            job_type=JobType(r["job_type"]),
+            profile_id=r["profile_id"],
+            status=JobStatus(r["status"]),
+            progress=float(r["progress"]),
+            stage_message=r["stage_message"],
+            error=r["error"],
+            output_path=r["output_path"],
+            force_now=bool(r["force_now"]),
+            created_at=datetime.fromisoformat(r["created_at"]),
+            updated_at=datetime.fromisoformat(r["updated_at"]),
+        )
+
+    def list_jobs(self, limit: int = 100) -> list[JobRecord]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def get_job(self, job_id: str) -> tuple[JobRecord, dict] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return None
+        return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
+
+    def claim_next_queued_job(self) -> tuple[JobRecord, dict] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN ('queued', 'waiting_gpu')
+                ORDER BY force_now DESC, created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None
+            return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: JobStatus | None = None,
+        progress: float | None = None,
+        stage_message: str | None = None,
+        error: str | None = None,
+        output_path: str | None = None,
+    ) -> None:
+        fields: list[str] = ["updated_at = ?"]
+        values: list[object] = [datetime.now(UTC).isoformat()]
+        if status is not None:
+            fields.append("status = ?")
+            values.append(status.value)
+        if progress is not None:
+            fields.append("progress = ?")
+            values.append(round(max(0.0, min(1.0, progress)), 4))
+        if stage_message is not None:
+            fields.append("stage_message = ?")
+            values.append(stage_message)
+        if error is not None:
+            fields.append("error = ?")
+            values.append(error)
+        if output_path is not None:
+            fields.append("output_path = ?")
+            values.append(output_path)
+        values.append(job_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", values)
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs SET status = 'cancelled', updated_at = ?
+                WHERE id = ? AND status IN ('queued', 'waiting_gpu')
+                """,
+                (datetime.now(UTC).isoformat(), job_id),
+            )
+        return cur.rowcount > 0
+
+    # ---- Auth Logins & Sessions ----
+
+    def create_login_pin(self, nonce_hash: str, pin_id: int, code: str, expires: float) -> None:
+        now = datetime.now(UTC).timestamp()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_logins WHERE expires < ?", (now,))
+            conn.execute(
+                "INSERT INTO auth_logins (hash, pin_id, code, expires) VALUES (?, ?, ?, ?)",
+                (nonce_hash, pin_id, code, expires),
+            )
+
+    def get_login_pin(self, nonce_hash: str) -> dict | None:
+        now = datetime.now(UTC).timestamp()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT pin_id, code, expires FROM auth_logins WHERE hash = ? AND expires > ?",
+                (nonce_hash, now),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def consume_login_and_create_session(
+        self,
+        nonce_hash: str,
+        session_hash: str,
+        user_id: str,
+        user_name: str,
+        user_avatar: str,
+        expires: float,
+    ) -> bool:
+        now = datetime.now(UTC).timestamp()
+        with self._connect() as conn:
+            deleted = conn.execute("DELETE FROM auth_logins WHERE hash = ?", (nonce_hash,)).rowcount
+            if not deleted:
+                return False
+            conn.execute("DELETE FROM auth_sessions WHERE expires < ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (hash, user_id, user_name, user_avatar, expires)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_hash, user_id, user_name, user_avatar, expires),
+            )
+        return True
+
+    def get_session(self, session_hash: str) -> dict | None:
+        now = datetime.now(UTC).timestamp()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT user_id AS id, user_name AS name, user_avatar AS avatar, expires
+                FROM auth_sessions
+                WHERE hash = ? AND expires > ?
+                """,
+                (session_hash, now),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, session_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE hash = ?", (session_hash,))

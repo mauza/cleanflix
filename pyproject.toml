@@ -1,0 +1,53 @@
+[project]
+name = "cleanflix"
+version = "0.3.0"
+description = "Self-hosted VidAngel-style content filter for Plex Movies and TV Shows"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.34,<1",
+  "pydantic>=2.10,<3",
+  "pydantic-settings>=2.7,<3",
+  "httpx>=0.28,<1",
+  "numpy>=1.26,<3",
+  "pillow>=11.0,<13",
+  "python-multipart>=0.0.20,<1",
+]
+
+[project.optional-dependencies]
+ml = [
+  "faster-whisper>=1.1.0",
+  "nvidia-cublas-cu12>=12.4",
+  "nvidia-cudnn-cu12>=9.1",
+  "nudenet>=3.4.2",
+  "smartcut>=1.2.0",
+]
+audio-sep = [
+  "audio-separator>=0.24.0",
+]
+
+[project.scripts]
+cleanflix = "cleanflix.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<10",
+  "ruff>=0.14,<1",
+]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cleanflix"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
