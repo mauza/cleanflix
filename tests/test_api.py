@@ -231,3 +231,36 @@ def test_poster_proxy_rejects_unsafe_paths(tmp_path: Path) -> None:
     # Valid path returns 404 when Plex is not configured
     r_ok_path = client.get("/api/library/poster", params={"path": "/library/metadata/42/thumb/170000"})
     assert r_ok_path.status_code == 404
+
+
+def test_system_status_authenticates_to_vlm_gateway(tmp_path: Path, monkeypatch) -> None:
+    """The VLM may sit behind an authenticated gateway (LiteLLM): probe /models with the key."""
+    seen: dict = {}
+
+    class _Resp:
+        status_code = 200
+
+    def fake_get(url, headers=None, timeout=None):
+        seen.update(url=url, headers=headers or {})
+        return (
+            _Resp()
+            if (headers or {}).get("Authorization") == "Bearer sk-gw"
+            else type("R", (), {"status_code": 401})()
+        )
+
+    monkeypatch.setattr("cleanflix.api.httpx.get", fake_get)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        media_transport="local",
+        vlm_enabled=True,
+        vlm_base_url="http://gateway.test/v1",
+        vlm_api_key="sk-gw",
+        plex_token="",
+        auth_enabled=False,
+        app_origin="http://testserver",
+    )
+    client = TestClient(create_app(settings=settings, start_worker=False))
+    vlm = client.get("/api/system/status").json()["vlm"]
+    assert seen["url"] == "http://gateway.test/v1/models"
+    assert vlm["reachable"] is True

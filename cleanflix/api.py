@@ -281,7 +281,11 @@ def create_app(
         vlm_ok = False
         if cfg.vlm_enabled:
             try:
-                r = httpx.get(f"{cfg.vlm_base_url.rstrip('/')}/models", timeout=2.5)
+                r = httpx.get(
+                    f"{cfg.vlm_base_url.rstrip('/')}/models",
+                    headers={"Authorization": f"Bearer {cfg.vlm_api_key}"},
+                    timeout=2.5,
+                )
                 vlm_ok = r.status_code == 200
             except Exception:
                 vlm_ok = False
