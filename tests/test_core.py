@@ -273,3 +273,28 @@ def test_db_migrates_untouched_tight_mute_pads_but_keeps_custom_ones(tmp_path) -
     db.save_profile(FilterProfile(mute_pad_before_ms=80, mute_pad_after_ms=90))
     kept = CleanFlixDB(db_path).get_profile("default")
     assert (kept.mute_pad_before_ms, kept.mute_pad_after_ms) == (80, 90)
+
+
+def test_worker_start_requeues_jobs_orphaned_by_a_restart(tmp_path) -> None:
+    from cleanflix.db import CleanFlixDB
+    from cleanflix.models import JobRecord, JobStatus
+    from cleanflix.worker import CleanFlixWorker
+
+    db = CleanFlixDB(tmp_path / "cf.db")
+    statuses = [JobStatus.DETECTING, JobStatus.RENDERING, JobStatus.COMPLETED, JobStatus.CANCELLED]
+    for st in statuses:
+        db.create_job(
+            JobRecord(id=st.value, media_id="m", media_kind=MediaKind.MOVIE, display_name="M", status=st)
+        )
+    worker = CleanFlixWorker(db, Settings(data_dir=tmp_path), poll_interval_sec=60)
+    worker.process_one = lambda: False  # Only exercise startup recovery
+    worker.start()
+    worker.stop()
+
+    after = {j.id: j.status for j in db.list_jobs()}
+    assert after == {
+        "detecting": JobStatus.QUEUED,
+        "rendering": JobStatus.QUEUED,
+        "completed": JobStatus.COMPLETED,
+        "cancelled": JobStatus.CANCELLED,
+    }

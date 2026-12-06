@@ -28,6 +28,10 @@ class CleanFlixWorker:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        # This is the only worker, so anything still marked active was orphaned by the last process
+        requeued = self.db.requeue_interrupted_jobs()
+        if requeued:
+            log.warning("Requeued %d jobs interrupted by a restart: %s", len(requeued), ", ".join(requeued))
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="cleanflix-worker", daemon=True)
         self._thread.start()

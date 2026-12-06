@@ -310,6 +310,21 @@ class CleanFlixDB:
                 return None
             return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
 
+    def requeue_interrupted_jobs(self) -> list[str]:
+        """Requeue jobs a previous process was running when it died (pod restart, deploy, OOM)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM jobs WHERE status IN ('detecting', 'rendering', 'publishing')"
+            ).fetchall()
+            conn.execute(
+                """
+                UPDATE jobs SET status = 'queued', progress = 0, stage_message = 'Requeued after restart',
+                updated_at = ? WHERE status IN ('detecting', 'rendering', 'publishing')
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
+        return [r["id"] for r in rows]
+
     def update_job(
         self,
         job_id: str,
