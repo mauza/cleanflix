@@ -195,14 +195,16 @@ def test_render_5_1_center_mute_and_scene_cut_end_to_end(tmp_path: Path) -> None
     assert 8.4 <= probe_out.duration_sec <= 9.5
     assert probe_out.audio_streams[0].channels == 6
 
-    # During mute window (1.7..2.3s): Front Center (ch 2) should be near-silent, while FL (ch 0) music stays intact!
-    fc_muted = _read_audio_rms(out, 1.7, 0.6, channel_idx=2, channels=6)
-    fl_muted_win = _read_audio_rms(out, 1.7, 0.6, channel_idx=0, channels=6)
-    fc_normal = _read_audio_rms(out, 3.2, 0.6, channel_idx=2, channels=6)
-    fl_normal = _read_audio_rms(out, 3.2, 0.6, channel_idx=0, channels=6)
-    assert fc_muted < 0.05 * fc_normal, f"Center channel was not muted: {fc_muted} vs {fc_normal}"
-    assert fl_muted_win > 0.85 * fl_normal, (
-        f"Left music channel should stay intact during center mute: {fl_muted_win} vs {fl_normal}"
+    # During mute window (1.7..2.3s): the front stage (FL/FR/FC) is near-silent because real mixes bleed
+    # dialogue into FL/FR, while the surround (ch 4) music bed stays intact.
+    for ch, name in ((0, "FL"), (1, "FR"), (2, "FC")):
+        muted = _read_audio_rms(out, 1.7, 0.6, channel_idx=ch, channels=6)
+        normal = _read_audio_rms(out, 3.2, 0.6, channel_idx=ch, channels=6)
+        assert muted < 0.05 * normal, f"{name} was not muted: {muted} vs {normal}"
+    sl_muted_win = _read_audio_rms(out, 1.7, 0.6, channel_idx=4, channels=6)
+    sl_normal = _read_audio_rms(out, 3.2, 0.6, channel_idx=4, channels=6)
+    assert sl_muted_win > 0.85 * sl_normal, (
+        f"Surround music should stay intact during a vocal mute: {sl_muted_win} vs {sl_normal}"
     )
 
     # Verify sidecar clean subtitle was scrubbed and time-shifted

@@ -205,8 +205,9 @@ class FilterProfile(BaseModel):
     custom_allow_words: list[str] = Field(default_factory=list)
     min_audio_confidence: float = 0.25
     min_visual_confidence: float = 0.60
-    mute_pad_before_ms: int = 40
-    mute_pad_after_ms: int = 60
+    # Whisper word timestamps drift 100-300 ms; tighter pads let word onsets/tails leak through
+    mute_pad_before_ms: int = 150
+    mute_pad_after_ms: int = 250
     mute_fade_ms: int = 30
     skip_pad_before_sec: float = 0.25
     skip_pad_after_sec: float = 0.25

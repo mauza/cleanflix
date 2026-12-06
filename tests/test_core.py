@@ -257,3 +257,19 @@ def test_plex_path_mapping_uses_configured_roots() -> None:
     assert client._map_plex_path_to_host("/plex/Other/x.mkv") == "/srv/media/Other/x.mkv"
     assert client._map_host_path_to_plex("/srv/media/TV-Clean/Show") == "/plex/TV-Clean/Show"
     assert client._map_host_path_to_plex("/elsewhere/x.mkv") == "/elsewhere/x.mkv"
+
+
+def test_db_migrates_untouched_tight_mute_pads_but_keeps_custom_ones(tmp_path) -> None:
+    from cleanflix.db import CleanFlixDB
+    from cleanflix.models import FilterProfile
+
+    db_path = tmp_path / "cf.db"
+    db = CleanFlixDB(db_path)
+    db.save_profile(FilterProfile(mute_pad_before_ms=40, mute_pad_after_ms=60, min_audio_confidence=0.4))
+    migrated = CleanFlixDB(db_path).get_profile("default")
+    assert (migrated.mute_pad_before_ms, migrated.mute_pad_after_ms) == (150, 250)
+    assert migrated.min_audio_confidence == 0.4
+
+    db.save_profile(FilterProfile(mute_pad_before_ms=80, mute_pad_after_ms=90))
+    kept = CleanFlixDB(db_path).get_profile("default")
+    assert (kept.mute_pad_before_ms, kept.mute_pad_after_ms) == (80, 90)

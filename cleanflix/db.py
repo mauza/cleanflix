@@ -88,8 +88,15 @@ class CleanFlixDB:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
         # Ensure default profile exists
-        if self.get_profile("default") is None:
+        default = self.get_profile("default")
+        if default is None:
             self.save_profile(FilterProfile())
+        elif (default.mute_pad_before_ms, default.mute_pad_after_ms) == (40, 60):
+            # Migrate the untouched pre-0.3.2 pads, which were too tight and leaked word onsets/tails
+            fresh = FilterProfile()
+            default.mute_pad_before_ms = fresh.mute_pad_before_ms
+            default.mute_pad_after_ms = fresh.mute_pad_after_ms
+            self.save_profile(default)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

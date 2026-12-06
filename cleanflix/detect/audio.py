@@ -268,6 +268,8 @@ def disambiguate_hits_with_llm(hits: list[AudioHit], settings: Settings) -> None
         "For each item, decide if the flagged word is genuinely profanity/blasphemy/crude sexual language "
         "(filter=true) or a benign/literal usage such as a proper name ('Dick Tracy'), an animal ('rooster/cock', "
         "'donkey/ass'), genuine religious prayer/reference, or harmless idiom (filter=false).\n"
+        "Exclamations like 'Oh God', 'Oh my God' or 'Jesus Christ' said in surprise, pain or frustration "
+        "ARE blasphemy (filter=true); only an actual prayer or literal talk about God/Jesus is benign.\n"
         'Return ONLY valid JSON: {"decisions": [{"id": "...", "filter": true/false, "reason": "short"}]}.\n\n'
         f"Items:\n{json.dumps(payload_items)}"
     )

@@ -247,6 +247,8 @@ def render_clean_audio(
                         mask = _blend_mask(we - ws, fade_samples)
                         orig_seg = samples[s0 + ws : s0 + we, 2]
                         samples[s0 + ws : s0 + we, 2] = orig_seg * (1.0 - mask) + inst_mono[ws:we] * mask
+                        # Dialogue also bleeds into FL/FR; only the center was separated, so duck those
+                        samples[s0 + ws : s0 + we, :2] *= _cosine_gain_curve(we - ws, fade_samples)[:, None]
                         handled_ids.add(w.source_id)
             else:
                 target_slice = samples[s0:e0, :2].copy() if channels >= 2 else samples[s0:e0, 0].copy()
@@ -291,8 +293,11 @@ def render_clean_audio(
         if we <= ws:
             continue
         curve = _cosine_gain_curve(we - ws, fade_samples, floor_gain=0.002)
-        if channels >= 6 and w.action in {AudioAction.MUTE_VOCAL, AudioAction.MUTE_CENTER}:
-            # Mute Front Center channel (dialogue), preserve FL/FR/SL/SR/LFE music & ambience
+        if channels >= 6 and w.action == AudioAction.MUTE_VOCAL:
+            # Dialogue bleeds into FL/FR on real mixes (and stereo downmixes fold it back in), so duck
+            # the whole front stage; surrounds + LFE keep the music/ambience bed
+            samples[ws:we, :3] *= curve[:, None]
+        elif channels >= 6 and w.action == AudioAction.MUTE_CENTER:
             samples[ws:we, 2] *= curve
         else:
             samples[ws:we, :] *= curve[:, None]
