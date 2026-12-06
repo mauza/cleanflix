@@ -10,6 +10,7 @@ from cleanflix.models import (
     AudioHit,
     FilterManifest,
     FilterProfile,
+    JobType,
     MediaItem,
     MediaKind,
     ProfanityCategory,
@@ -291,10 +292,42 @@ def test_worker_start_requeues_jobs_orphaned_by_a_restart(tmp_path) -> None:
     worker.start()
     worker.stop()
 
-    after = {j.id: j.status for j in db.list_jobs()}
+    after = {j.id: (j.status, j.job_type) for j in db.list_jobs()}
     assert after == {
-        "detecting": JobStatus.QUEUED,
-        "rendering": JobStatus.QUEUED,
-        "completed": JobStatus.COMPLETED,
-        "cancelled": JobStatus.CANCELLED,
+        "detecting": (JobStatus.QUEUED, JobType.FULL),
+        # Detection saved its manifest before rendering began, so only the render reruns
+        "rendering": (JobStatus.QUEUED, JobType.RENDER_ONLY),
+        "completed": (JobStatus.COMPLETED, JobType.FULL),
+        "cancelled": (JobStatus.CANCELLED, JobType.FULL),
     }
+
+
+def test_job_that_keeps_dying_with_the_process_fails_instead_of_looping(tmp_path) -> None:
+    # Production: job-8059475bcf (a 4K film) OOMKilled the pod ~12 times in a row on 2026-12-06
+    from cleanflix.db import MAX_INTERRUPTIONS, CleanFlixDB
+    from cleanflix.models import JobRecord, JobStatus
+
+    db = CleanFlixDB(tmp_path / "cf.db")
+    db.create_job(JobRecord(id="j", media_id="m", media_kind=MediaKind.MOVIE, display_name="M"))
+    for _ in range(MAX_INTERRUPTIONS):
+        db.update_job("j", status=JobStatus.RENDERING)
+        assert db.requeue_interrupted_jobs() == (["j"], [])
+
+    db.update_job("j", status=JobStatus.RENDERING)
+    assert db.requeue_interrupted_jobs() == ([], ["j"])
+    job, _ = db.get_job("j")
+    assert job.status == JobStatus.FAILED
+    assert "out of memory" in job.error
+
+
+def test_db_adds_interruptions_column_to_an_existing_jobs_table(tmp_path) -> None:
+    import sqlite3
+
+    from cleanflix.db import CleanFlixDB
+
+    CleanFlixDB(tmp_path / "cf.db")
+    with sqlite3.connect(tmp_path / "cf.db") as conn:
+        conn.execute("ALTER TABLE jobs DROP COLUMN interruptions")
+
+    db = CleanFlixDB(tmp_path / "cf.db")
+    assert db.requeue_interrupted_jobs() == ([], [])

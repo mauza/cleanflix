@@ -22,6 +22,9 @@ from cleanflix.models import (
     UserOverride,
 )
 
+# Requeues allowed after a job was interrupted by a restart; the next interruption fails it
+MAX_INTERRUPTIONS = 2
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS profiles (
     id TEXT PRIMARY KEY,
@@ -56,6 +59,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     output_path TEXT,
     force_now INTEGER NOT NULL DEFAULT 0,
+    interruptions INTEGER NOT NULL DEFAULT 0,
     payload_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -87,6 +91,9 @@ class CleanFlixDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+            if "interruptions" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0")
         # Ensure default profile exists
         default = self.get_profile("default")
         if default is None:
@@ -310,20 +317,43 @@ class CleanFlixDB:
                 return None
             return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
 
-    def requeue_interrupted_jobs(self) -> list[str]:
-        """Requeue jobs a previous process was running when it died (pod restart, deploy, OOM)."""
+    def requeue_interrupted_jobs(self) -> tuple[list[str], list[str]]:
+        """Requeue jobs a previous process was running when it died (pod restart, deploy, OOM).
+
+        A job that keeps taking the process down with it (an encode outgrowing the memory limit)
+        fails after MAX_INTERRUPTIONS requeues instead of looping forever. A full job that died
+        while rendering resumes at the render: its manifest was saved before rendering started.
+        Returns (requeued ids, failed ids).
+        """
+        now = datetime.now(UTC).isoformat()
+        requeued: list[str] = []
+        failed: list[str] = []
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM jobs WHERE status IN ('detecting', 'rendering', 'publishing')"
+                "SELECT id, job_type, status, interruptions FROM jobs "
+                "WHERE status IN ('detecting', 'rendering', 'publishing')"
             ).fetchall()
-            conn.execute(
-                """
-                UPDATE jobs SET status = 'queued', progress = 0, stage_message = 'Requeued after restart',
-                updated_at = ? WHERE status IN ('detecting', 'rendering', 'publishing')
-                """,
-                (datetime.now(UTC).isoformat(),),
-            )
-        return [r["id"] for r in rows]
+            for r in rows:
+                interruptions = r["interruptions"] + 1
+                if interruptions > MAX_INTERRUPTIONS:
+                    msg = f"Interrupted by {interruptions} restarts, most likely out of memory; not retrying"
+                    conn.execute(
+                        "UPDATE jobs SET status = 'failed', interruptions = ?, error = ?, stage_message = ?, "
+                        "updated_at = ? WHERE id = ?",
+                        (interruptions, msg, f"Failed: {msg}", now, r["id"]),
+                    )
+                    failed.append(r["id"])
+                    continue
+                job_type = r["job_type"]
+                if job_type == JobType.FULL and r["status"] in (JobStatus.RENDERING, JobStatus.PUBLISHING):
+                    job_type = JobType.RENDER_ONLY.value
+                conn.execute(
+                    "UPDATE jobs SET status = 'queued', job_type = ?, interruptions = ?, progress = 0, "
+                    "stage_message = 'Requeued after restart', updated_at = ? WHERE id = ?",
+                    (job_type, interruptions, now, r["id"]),
+                )
+                requeued.append(r["id"])
+        return requeued, failed
 
     def update_job(
         self,

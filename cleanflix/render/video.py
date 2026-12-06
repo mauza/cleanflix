@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -11,6 +13,41 @@ from cleanflix.media_io import AudioStreamInfo, MediaProbe
 from cleanflix.models import RenderPlan
 
 log = logging.getLogger(__name__)
+
+# smartcut re-encodes cut-point GOPs with the source's own x265 settings, which for a UHD release
+# can mean an 80-frame lookahead, and x265 sizes its thread pool to the host, not the container.
+# A synthetic 4K 10-bit cut peaked at 8.8 GiB that way (and OOMKilled an 8 GiB pod); with these
+# caps it peaked at 3.9 GiB. None of them change the bitstream syntax smartcut splices back in.
+SMARTCUT_X265_CAPS = "frame-threads=2:rc-lookahead=20"
+
+
+def _cpu_budget() -> int:
+    """CPUs this process may use: the cgroup v2 CPU quota when one is set, else every core."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            return max(1, math.ceil(int(quota) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return os.cpu_count() or 1
+
+
+def _cap_smartcut_x265(video_cutter_cls: type) -> None:
+    """Append thread and lookahead caps to the x265 params smartcut derives from the source."""
+    if getattr(video_cutter_cls, "_cleanflix_capped", False):
+        return
+    init_encoder = video_cutter_cls.init_encoder
+
+    def capped_init_encoder(self) -> None:
+        init_encoder(self)
+        if self.codec_name == "hevc":
+            # x265 applies params in order, so these override the copied source values
+            caps = f"pools={_cpu_budget()}:{SMARTCUT_X265_CAPS}"
+            params = self.encoding_options.get("x265-params")
+            self.encoding_options["x265-params"] = f"{params}:{caps}" if params else caps
+
+    video_cutter_cls.init_encoder = capped_init_encoder
+    video_cutter_cls._cleanflix_capped = True
 
 
 def _mux_no_cuts(
@@ -73,15 +110,19 @@ def _try_smartcut(
     try:
         from fractions import Fraction
 
-        from smartcut.cut_video import VideoSettings, smart_cut
+        from smartcut.cut_video import VideoCutter, VideoSettings, smart_cut
         from smartcut.media_container import MediaContainer
         from smartcut.media_utils import VideoExportMode, VideoExportQuality
         from smartcut.misc_data import AudioExportInfo, AudioExportSettings
     except ImportError:
         return False
 
+    _cap_smartcut_x265(VideoCutter)
     try:
         src = MediaContainer(str(muxed_full_mkv))
+        if src.video_stream is not None:
+            # FFmpeg's auto frame threading also sizes to the host; each thread holds UHD frames
+            src.video_stream.codec_context.thread_count = _cpu_budget()
         segs = [
             (Fraction(s).limit_denominator(10000), Fraction(e).limit_denominator(10000))
             for s, e in keep_segments
@@ -118,8 +159,17 @@ def _choose_video_encoder(probe: MediaProbe) -> list[str]:
 def _choose_cpu_video_encoder(probe: MediaProbe) -> list[str]:
     codec = probe.video_codec.lower()
     if codec in {"hevc", "h265"}:
-        return ["-c:v", "libx265", "-preset", "medium", "-crf", "19"]
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+        return [
+            "-c:v",
+            "libx265",
+            "-preset",
+            "medium",
+            "-crf",
+            "19",
+            "-x265-params",
+            f"pools={_cpu_budget()}",
+        ]
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-threads", str(_cpu_budget())]
 
 
 def _ffmpeg_cut_segments(

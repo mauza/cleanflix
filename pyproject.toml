@@ -1,6 +1,6 @@
 [project]
 name = "cleanflix"
-version = "0.3.4"
+version = "0.3.5"
 description = "Self-hosted VidAngel-style content filter for Plex Movies and TV Shows"
 requires-python = ">=3.12"
 dependencies = [
