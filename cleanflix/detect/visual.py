@@ -306,6 +306,75 @@ def verify_window_with_vlm(
         return None
 
 
+# Coarse sweep: 16 frames 5 s apart = 80 s per VLM call; refinement: 16 consecutive 1 s frames per call
+COARSE_STEP_SEC = 5.0
+FINE_WINDOW_SEC = 16.0
+MIN_SWEEP_CONFIDENCE = 0.65
+
+
+@dataclass
+class SceneHit:
+    start_sec: float
+    end_sec: float
+    category: VisualCategory
+    confidence: float
+    description: str
+    frame_path: Path
+
+
+def _flagged(verdict: tuple[VisualCategory, float, str] | None) -> bool:
+    return bool(
+        verdict and verdict[0] != VisualCategory.FALSE_POSITIVE and verdict[1] >= MIN_SWEEP_CONFIDENCE
+    )
+
+
+def sweep_scenes_with_vlm(
+    frames: list[tuple[float, Path]],
+    settings: Settings,
+    advisory: AdvisorySummary | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> list[SceneHit]:
+    """Find intimate scenes NudeNet can't see: coarse 80 s VLM sweep, then re-check flagged spans in 16 s windows.
+
+    Same-category fine windows separated by at most one benign window merge, so a montage becomes one scene.
+    """
+    if not frames:
+        return []
+    frame_step = 1.0 / settings.visual_sample_fps
+    coarse = frames[:: max(1, round(COARSE_STEP_SEC / frame_step))]
+    batches = [coarse[i : i + 16] for i in range(0, len(coarse), 16)]
+    spans: list[tuple[float, float]] = []
+    for n, batch in enumerate(batches):
+        if _flagged(verify_window_with_vlm(batch, settings, advisory=advisory)):
+            # Pad by one fine window each side: the scene may start/end just outside the sampled frames
+            s, e = batch[0][0] - FINE_WINDOW_SEC, batch[-1][0] + COARSE_STEP_SEC + FINE_WINDOW_SEC
+            if spans and s <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], e)
+            else:
+                spans.append((s, e))
+        if progress_cb:
+            progress_cb(0.7 + 0.1 * (n + 1) / len(batches), f"VLM scene sweep {n + 1}/{len(batches)}")
+
+    hits: list[SceneHit] = []
+    per_window = max(1, round(FINE_WINDOW_SEC / frame_step))
+    for span_start, span_end in spans:
+        span_frames = [(ts, fp) for ts, fp in frames if span_start <= ts < span_end]
+        for i in range(0, len(span_frames), per_window):
+            window = span_frames[i : i + per_window]
+            verdict = verify_window_with_vlm(window, settings, advisory=advisory)
+            if not verdict or not _flagged(verdict):
+                continue
+            cat, conf, desc = verdict
+            start, end = window[0][0], window[-1][0] + frame_step
+            prev = hits[-1] if hits else None
+            if prev and prev.category == cat and start - prev.end_sec <= FINE_WINDOW_SEC + 1e-6:
+                prev.end_sec = end
+                prev.confidence = max(prev.confidence, conf)
+            else:
+                hits.append(SceneHit(start, end, cat, conf, desc, window[len(window) // 2][1]))
+    return hits
+
+
 def snap_interval_to_shots(
     start_sec: float,
     end_sec: float,
@@ -373,44 +442,29 @@ def detect_visual_scenes(
 
     clusters = cluster_frame_detections(detections, merge_gap_sec=8.0)
 
-    # If IMDb advisory warns of moderate/severe sex/nudity but NudeNet found 0 exposed frames
-    # (e.g. clothed/under-the-sheets simulated sex scene), run a coarse VLM sweep over 2x2 sheets.
-    vlm_sweep_intervals: list[VisualInterval] = []
-    if (
-        not clusters
-        and settings.vlm_enabled
-        and advisory
-        and advisory.sex_nudity_severity in {"moderate", "severe"}
-    ):
-        log.info(
-            "Advisory indicates %s sex/nudity with 0 NudeNet hits; running coarse VLM sweep",
-            advisory.sex_nudity_severity,
-        )
-        step = max(1, int(settings.visual_sample_fps * 5))  # 1 frame every 5 s -> 16 frames = 80 s per call
-        coarse_frames = frames[::step]
-        for idx in range(0, len(coarse_frames), 16):
-            batch = coarse_frames[idx : idx + 16]
-            verdict = verify_window_with_vlm(batch, settings, advisory=advisory)
-            if verdict and verdict[0] != VisualCategory.FALSE_POSITIVE and verdict[1] >= 0.65:
-                cat, conf, desc = verdict
-                s_ts = batch[0][0]
-                e_ts = min(probe.duration_sec, batch[-1][0] + 5.0)
-                iv_id = f"v-{uuid.uuid4().hex[:8]}"
-                thumb_rel = f"{media_id_safe}/{iv_id}.jpg"
-                save_blurred_thumbnail(batch[len(batch) // 2][1], settings.thumbnails_dir / thumb_rel)
-                vlm_sweep_intervals.append(
-                    VisualInterval(
-                        id=iv_id,
-                        start_sec=round(s_ts, 3),
-                        end_sec=round(e_ts, 3),
-                        category=cat,
-                        confidence=round(conf, 3),
-                        vlm_verified=True,
-                        vlm_description=desc,
-                        thumbnail_path=thumb_rel,
-                    )
-                )
+    # NudeNet only fires on exposed skin (and misfires on costumes/fights), so clothed, under-the-sheets
+    # or montage sex scenes are found by sweeping the whole film with the VLM regardless of NudeNet.
+    sweep_hits: list[SceneHit] = []
+    if settings.vlm_enabled:
+        sweep_hits = sweep_scenes_with_vlm(frames, settings, advisory=advisory, progress_cb=progress_cb)
         detector_ver = f"{detector_ver}+vlm-sweep"
+    vlm_sweep_intervals: list[VisualInterval] = []
+    for hit in sweep_hits:
+        iv_id = f"v-{uuid.uuid4().hex[:8]}"
+        thumb_rel = f"{media_id_safe}/{iv_id}.jpg"
+        save_blurred_thumbnail(hit.frame_path, settings.thumbnails_dir / thumb_rel)
+        vlm_sweep_intervals.append(
+            VisualInterval(
+                id=iv_id,
+                start_sec=round(hit.start_sec, 3),
+                end_sec=round(min(probe.duration_sec, hit.end_sec), 3),
+                category=hit.category,
+                confidence=round(hit.confidence, 3),
+                vlm_verified=True,
+                vlm_description=hit.description,
+                thumbnail_path=thumb_rel,
+            )
+        )
 
     if not clusters and not vlm_sweep_intervals:
         return [], False, "", detector_ver
@@ -428,7 +482,8 @@ def detect_visual_scenes(
         has_exposed = any(lbl in EXPOSED_CLASSES for lbl in all_labels)
 
         # Pull surrounding context frames for VLM verification
-        win_frames = [(ts, fp) for ts, fp in frame_lookup if raw_start - 3.0 <= ts <= raw_end + 3.0]
+        # ~16 s of surrounding context so one ambiguous frame isn't judged in isolation
+        win_frames = [(ts, fp) for ts, fp in frame_lookup if raw_start - 8.0 <= ts <= raw_end + 8.0]
         verdict = verify_window_with_vlm(
             win_frames or [(d.timestamp_sec, d.frame_path) for d in cl], settings, advisory=advisory
         )
