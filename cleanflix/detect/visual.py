@@ -16,7 +16,7 @@ from typing import Callable
 import httpx
 from PIL import Image, ImageDraw, ImageFilter
 
-from cleanflix.config import Settings
+from cleanflix.config import Settings, cpu_budget
 from cleanflix.mcf import format_timestamp
 from cleanflix.media_io import MediaProbe
 from cleanflix.models import AdvisorySummary, VisualCategory, VisualInterval
@@ -61,6 +61,8 @@ def detect_shot_boundaries_window(
         "ffmpeg",
         "-v",
         "info",
+        "-threads",
+        str(cpu_budget()),
         "-ss",
         f"{s0:.3f}",
         "-t",
@@ -88,6 +90,8 @@ def detect_shot_boundaries(video_path: Path, threshold: float = 0.32) -> list[fl
         "ffmpeg",
         "-v",
         "info",
+        "-threads",
+        str(cpu_budget()),
         "-i",
         str(video_path),
         "-vf",
@@ -119,7 +123,7 @@ def sample_video_frames(
     pattern = str(frames_dir / "frame_%06d.jpg")
 
     def _build_cmd(use_cuda: bool) -> list[str]:
-        cmd = ["ffmpeg", "-y", "-v", "error"]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-threads", str(cpu_budget())]
         if use_cuda:
             cmd += ["-hwaccel", "cuda"]
         if start_sec is not None:
@@ -147,42 +151,78 @@ def sample_video_frames(
     return [(base + (idx / fps), f) for idx, f in enumerate(files)]
 
 
+def _build_nudenet_detector(threads: int):
+    """Instantiate NudeDetector with ONNXRuntime + OpenCV thread pools capped to our budget."""
+    from nudenet import NudeDetector
+
+    try:
+        import cv2
+
+        cv2.setNumThreads(threads)
+    except Exception:
+        pass
+
+    try:
+        import inspect
+
+        import onnxruntime as ort
+
+        model_path = Path(inspect.getfile(NudeDetector)).parent / "320n.onnx"
+        if model_path.is_file():
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = threads
+            opts.inter_op_num_threads = 1
+            detector = object.__new__(NudeDetector)
+            detector.onnx_session = ort.InferenceSession(
+                str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+            detector.input_width = 320
+            detector.input_height = 320
+            detector.input_name = detector.onnx_session.get_inputs()[0].name
+            return detector
+    except Exception as exc:
+        log.debug("Falling back to default NudeDetector session options: %s", exc)
+
+    return NudeDetector()
+
+
 def run_nudenet_scan(
     frames: list[tuple[float, Path]],
     threshold: float = 0.45,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> tuple[list[FrameDetection], str]:
     """Run NudeNet ONNX detector across sampled frames."""
-    from nudenet import NudeDetector
-
-    detector = NudeDetector()
+    detector = _build_nudenet_detector(cpu_budget())
     flagged: list[FrameDetection] = []
     total = max(1, len(frames))
-    for i, (ts, path) in enumerate(frames):
-        dets = detector.detect(str(path))
-        best_score = 0.0
-        labels: list[str] = []
-        for d in dets:
-            cls = d.get("class", "")
-            score = float(d.get("score", 0.0))
-            if cls in EXPOSED_CLASSES and score >= threshold:
-                best_score = max(best_score, score)
-                labels.append(cls)
-            elif cls in PARTIAL_CLASSES and score >= max(0.65, threshold + 0.15):
-                best_score = max(best_score, score * 0.75)
-                labels.append(cls)
-        if labels:
-            flagged.append(
-                FrameDetection(
-                    timestamp_sec=ts,
-                    frame_path=path,
-                    nudenet_score=round(best_score, 3),
-                    labels=sorted(set(labels)),
+    try:
+        for i, (ts, path) in enumerate(frames):
+            dets = detector.detect(str(path))
+            best_score = 0.0
+            labels: list[str] = []
+            for d in dets:
+                cls = d.get("class", "")
+                score = float(d.get("score", 0.0))
+                if cls in EXPOSED_CLASSES and score >= threshold:
+                    best_score = max(best_score, score)
+                    labels.append(cls)
+                elif cls in PARTIAL_CLASSES and score >= max(0.65, threshold + 0.15):
+                    best_score = max(best_score, score * 0.75)
+                    labels.append(cls)
+            if labels:
+                flagged.append(
+                    FrameDetection(
+                        timestamp_sec=ts,
+                        frame_path=path,
+                        nudenet_score=round(best_score, 3),
+                        labels=sorted(set(labels)),
+                    )
                 )
-            )
-        if progress_cb and (i % 50 == 0 or i == total - 1):
-            frac = (i + 1) / total
-            progress_cb(frac * 0.7, f"Scanning frames with NudeNet ({int(frac * 100)}%)")
+            if progress_cb and (i % 50 == 0 or i == total - 1):
+                frac = (i + 1) / total
+                progress_cb(frac * 0.7, f"Scanning frames with NudeNet ({int(frac * 100)}%)")
+    finally:
+        del detector
 
     return flagged, "nudenet-onnx"
 

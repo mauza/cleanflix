@@ -13,7 +13,7 @@ from typing import Callable
 
 import httpx
 
-from cleanflix.config import Settings
+from cleanflix.config import Settings, cpu_budget
 from cleanflix.gpu_guard import select_inference_device
 from cleanflix.media_io import (
     MediaProbe,
@@ -83,7 +83,18 @@ def parse_srt_text(content: str) -> list[SrtCue]:
 def extract_speech_wav(video_path: Path, probe: MediaProbe, out_wav: Path) -> Path:
     """Extract 16 kHz mono WAV optimized for ASR (preferring 5.1/7.1 center dialogue channel)."""
     audio = pick_primary_audio_stream(probe)
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(video_path), "-map", f"0:{audio.index}"]
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-threads",
+        str(cpu_budget()),
+        "-i",
+        str(video_path),
+        "-map",
+        f"0:{audio.index}",
+    ]
     if audio.channels >= 6:
         # Center channel (FC) carries primary movie dialogue; blend slight FL/FR in case speech is panned
         cmd += ["-af", "pan=mono|c0=0.8*FC+0.1*FL+0.1*FR"]
@@ -167,7 +178,12 @@ def transcribe_words_whisper(
         if progress_cb:
             progress_cb(0.05, f"Loading Whisper ({settings.whisper_model} on {device})")
         try:
-            model = WhisperModel(settings.whisper_model, device=device, compute_type=compute_type)
+            model = WhisperModel(
+                settings.whisper_model,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=cpu_budget(),
+            )
             segments, info = model.transcribe(
                 str(wav_path),
                 word_timestamps=True,

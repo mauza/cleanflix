@@ -2,10 +2,31 @@
 
 from __future__ import annotations
 
+import math
+import os
 from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def cpu_budget() -> int:
+    """Thread cap for heavy media/ML work: CLEANFLIX_CPU_THREADS, else cgroup v2 quota, else host cores."""
+    raw = os.environ.get("CLEANFLIX_CPU_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            return max(1, math.ceil(int(quota) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return os.cpu_count() or 1
 
 
 class Settings(BaseSettings):

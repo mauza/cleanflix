@@ -2,38 +2,58 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import logging
-import math
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
+from cleanflix.config import cpu_budget
 from cleanflix.media_io import AudioStreamInfo, MediaProbe
 from cleanflix.models import RenderPlan
 
 log = logging.getLogger(__name__)
 
 # smartcut re-encodes cut-point GOPs with the source's own x265 settings, which for a UHD release
-# can mean an 80-frame lookahead, and x265 sizes its thread pool to the host, not the container.
-# A synthetic 4K 10-bit cut peaked at 8.8 GiB that way (and OOMKilled an 8 GiB pod); with these
-# caps it peaked at 3.9 GiB. None of them change the bitstream syntax smartcut splices back in.
+# can mean an 80-frame lookahead and numa-pools=32, sizing its thread pool to the host, not the
+# container. A synthetic 4K 10-bit cut peaked at 8.8 GiB that way (and OOMKilled an 8 GiB pod);
+# with these caps it peaks under ~4 GiB. None of them change the bitstream syntax smartcut splices.
 SMARTCUT_X265_CAPS = "frame-threads=2:rc-lookahead=20"
+_X265_OVERRIDDEN_KEYS = frozenset(
+    {"pools", "numa-pools", "frame-threads", "rc-lookahead", "lookahead-threads"}
+)
+
+_cpu_budget = cpu_budget
 
 
-def _cpu_budget() -> int:
-    """CPUs this process may use: the cgroup v2 CPU quota when one is set, else every core."""
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-        if quota != "max":
-            return max(1, math.ceil(int(quota) / int(period)))
-    except (OSError, ValueError):
-        pass
-    return os.cpu_count() or 1
+def _apply_x265_caps(existing: str | None, *, pools: int) -> str:
+    """Strip conflicting thread/lookahead keys (including aliases) and append our caps.
+
+    FFmpeg's libx265 wrapper parses x265-params into an AVDictionary, where overwriting a
+    duplicate key (like frame-threads) swaps the last entry into the old slot and reorders
+    the dict. Simply appending pools=N after a source's numa-pools=32 therefore lets
+    numa-pools=32 win once frame-threads is overwritten. Stripping all conflicting keys
+    first avoids any alias or reordering surprise.
+    """
+    kept: list[str] = []
+    if existing:
+        for part in existing.split(":"):
+            if not part:
+                continue
+            key = part.split("=", 1)[0].strip().lower().replace("_", "-")
+            if key in _X265_OVERRIDDEN_KEYS:
+                continue
+            kept.append(part)
+    kept.append(f"pools={pools}")
+    kept.append(SMARTCUT_X265_CAPS)
+    return ":".join(kept)
 
 
 def _cap_smartcut_x265(video_cutter_cls: type) -> None:
-    """Append thread and lookahead caps to the x265 params smartcut derives from the source."""
+    """Override thread and lookahead caps on the x265 params smartcut derives from the source."""
     if getattr(video_cutter_cls, "_cleanflix_capped", False):
         return
     init_encoder = video_cutter_cls.init_encoder
@@ -41,10 +61,8 @@ def _cap_smartcut_x265(video_cutter_cls: type) -> None:
     def capped_init_encoder(self) -> None:
         init_encoder(self)
         if self.codec_name == "hevc":
-            # x265 applies params in order, so these override the copied source values
-            caps = f"pools={_cpu_budget()}:{SMARTCUT_X265_CAPS}"
             params = self.encoding_options.get("x265-params")
-            self.encoding_options["x265-params"] = f"{params}:{caps}" if params else caps
+            self.encoding_options["x265-params"] = _apply_x265_caps(params, pools=_cpu_budget())
 
     video_cutter_cls.init_encoder = capped_init_encoder
     video_cutter_cls._cleanflix_capped = True
@@ -101,12 +119,12 @@ def _mux_no_cuts(
     return out_mkv
 
 
-def _try_smartcut(
+def _run_smartcut_in_process(
     muxed_full_mkv: Path,
     keep_segments: list[tuple[float, float]],
     out_mkv: Path,
 ) -> bool:
-    """Attempt lossless GOP-boundary smart cutting via skeskinen/smartcut."""
+    """Execute skeskinen/smartcut inside the current process."""
     try:
         from fractions import Fraction
 
@@ -147,6 +165,40 @@ def _try_smartcut(
         return False
 
 
+def _try_smartcut(
+    muxed_full_mkv: Path,
+    keep_segments: list[tuple[float, float]],
+    out_mkv: Path,
+) -> bool:
+    """Attempt lossless GOP-boundary smart cutting in an isolated child process.
+
+    Running smartcut in a short-lived subprocess ensures Linux reclaims 100% of PyAV, x265,
+    MediaContainer packet buffers, and glibc malloc arenas when the cut finishes, rather than
+    retaining gigabytes of RSS in the long-lived worker process until the next job OOMs.
+    """
+    if importlib.util.find_spec("smartcut") is None:
+        return False
+
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "cleanflix.render.video", str(muxed_full_mkv), str(out_mkv)],
+            input=json.dumps(keep_segments),
+            text=True,
+            check=False,
+        )
+    except Exception as exc:
+        log.warning("smartcut subprocess launch failed (%s); falling back to FFmpeg", exc)
+        return False
+
+    if res.returncode != 0:
+        log.warning(
+            "smartcut subprocess exited with code %d; falling back to FFmpeg segment cutting",
+            res.returncode,
+        )
+        return False
+    return out_mkv.exists() and out_mkv.stat().st_size > 0
+
+
 def _choose_video_encoder(probe: MediaProbe) -> list[str]:
     """Pick a fast, visually lossless encoder matching source codec/HDR when FFmpeg fallback runs."""
     codec = probe.video_codec.lower()
@@ -158,6 +210,7 @@ def _choose_video_encoder(probe: MediaProbe) -> list[str]:
 
 def _choose_cpu_video_encoder(probe: MediaProbe) -> list[str]:
     codec = probe.video_codec.lower()
+    budget = _cpu_budget()
     if codec in {"hevc", "h265"}:
         return [
             "-c:v",
@@ -167,9 +220,9 @@ def _choose_cpu_video_encoder(probe: MediaProbe) -> list[str]:
             "-crf",
             "19",
             "-x265-params",
-            f"pools={_cpu_budget()}",
+            _apply_x265_caps(None, pools=budget),
         ]
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-threads", str(_cpu_budget())]
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-threads", str(budget)]
 
 
 def _ffmpeg_cut_segments(
@@ -219,12 +272,15 @@ def _ffmpeg_cut_segments(
             else ["-c:a", "aac", "-b:a", "256k"]
         )
 
+        threads = str(_cpu_budget())
         for enc_args in (_choose_video_encoder(probe), _choose_cpu_video_encoder(probe)):
             cmd = [
                 "ffmpeg",
                 "-y",
                 "-v",
                 "error",
+                "-threads",
+                threads,
                 "-i",
                 str(muxed_full_mkv),
                 "-filter_complex",
@@ -247,6 +303,7 @@ def _ffmpeg_cut_segments(
     # Large segment list fallback: cut individually + concat demuxer
     concat_lines: list[str] = []
     enc_args = _choose_cpu_video_encoder(probe)
+    threads = str(_cpu_budget())
     for idx, (s, e) in enumerate(keep_segments):
         seg_file = seg_dir / f"seg_{idx:04d}.mkv"
         subprocess.run(
@@ -255,6 +312,8 @@ def _ffmpeg_cut_segments(
                 "-y",
                 "-v",
                 "error",
+                "-threads",
+                threads,
                 "-ss",
                 f"{s:.3f}",
                 "-to",
@@ -379,3 +438,21 @@ def render_cut_video(
 
     full_clean_mkv.unlink(missing_ok=True)
     return out_mkv
+
+
+def _smartcut_cli(argv: list[str]) -> int:
+    """Subprocess entrypoint for isolated smartcut execution."""
+    if len(argv) != 2:
+        return 2
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    in_path, out_path = Path(argv[0]), Path(argv[1])
+    raw_segments = json.loads(sys.stdin.read())
+    keep_segments = [(float(s), float(e)) for s, e in raw_segments]
+    return 0 if _run_smartcut_in_process(in_path, keep_segments, out_path) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_smartcut_cli(sys.argv[1:]))

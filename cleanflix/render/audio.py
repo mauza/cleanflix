@@ -10,7 +10,7 @@ from typing import Callable
 
 import numpy as np
 
-from cleanflix.config import Settings
+from cleanflix.config import Settings, cpu_budget
 from cleanflix.media_io import AudioStreamInfo, MediaProbe, pick_primary_audio_stream
 from cleanflix.models import AudioAction, MuteWindow
 
@@ -174,12 +174,15 @@ def render_clean_audio(
 
     # Decode primary audio track to raw float32 PCM on local scratch disk
     raw_pcm = work_dir / "audio_orig.f32"
+    threads = str(cpu_budget())
     subprocess.run(
         [
             "ffmpeg",
             "-y",
             "-v",
             "error",
+            "-threads",
+            threads,
             "-i",
             str(video_path),
             "-map",
@@ -318,6 +321,8 @@ def render_clean_audio(
             "-y",
             "-v",
             "error",
+            "-threads",
+            threads,
             "-f",
             "f32le",
             "-ar",

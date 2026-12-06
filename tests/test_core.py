@@ -331,3 +331,99 @@ def test_db_adds_interruptions_column_to_an_existing_jobs_table(tmp_path) -> Non
 
     db = CleanFlixDB(tmp_path / "cf.db")
     assert db.requeue_interrupted_jobs() == ([], [])
+
+
+def test_cpu_budget_honors_env_override(monkeypatch) -> None:
+    from cleanflix.config import cpu_budget
+
+    monkeypatch.setenv("CLEANFLIX_CPU_THREADS", "4")
+    assert cpu_budget() == 4
+    monkeypatch.setenv("CLEANFLIX_CPU_THREADS", "not-a-number")
+    assert cpu_budget() >= 1
+
+
+def test_apply_x265_caps_strips_aliases_so_avdictionary_cannot_resurrect_pools() -> None:
+    # Regression: source HEVC SEI had frame-threads=6:numa-pools=32; appending pools=6:frame-threads=2
+    # triggered FFmpeg AVDictionary's overwrite-swap, moving pools=6 before numa-pools=32 so x265
+    # still spawned 32 threads.
+    import subprocess
+    import sys
+
+    from cleanflix.render.video import _apply_x265_caps
+
+    source = "cpuid=1111039:frame-threads=6:numa-pools=32:rc-lookahead=80:lookahead_threads=4:crf=16.0"
+    capped = _apply_x265_caps(source, pools=4)
+    keys = [p.split("=", 1)[0] for p in capped.split(":")]
+    assert "numa-pools" not in keys
+    assert "lookahead_threads" not in keys
+    assert keys.count("pools") == 1
+    assert keys.count("frame-threads") == 1
+    assert keys.count("rc-lookahead") == 1
+    assert "pools=4:frame-threads=2:rc-lookahead=20" in capped
+    assert "crf=16.0" in capped
+
+    # Verify against real PyAV/libx265 when installed
+    probe_code = f"""
+import av, numpy as np
+from fractions import Fraction
+cc = av.CodecContext.create("hevc", "w")
+cc.options.update({{"crf": "20", "x265-params": {("log-level=2:" + capped)!r}}})
+cc.width, cc.height, cc.pix_fmt = 320, 240, "yuv420p"
+cc.time_base = Fraction(1, 24)
+cc.thread_type = "FRAME"
+cc.encode(av.VideoFrame.from_ndarray(np.zeros((240, 320, 3), np.uint8), format="rgb24").reformat(format="yuv420p"))
+cc.encode(None)
+"""
+    res = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True)
+    if res.returncode == 0:
+        combined = res.stdout + res.stderr
+        assert "Thread pool created using 4 threads" in combined, combined
+        assert "frame threads / pool features       : 2" in combined, combined
+
+
+def test_try_smartcut_runs_in_isolated_subprocess(tmp_path, monkeypatch, capfd) -> None:
+    import importlib.util
+    import subprocess
+
+    if importlib.util.find_spec("smartcut") is None:
+        return
+
+    from cleanflix.render.video import _try_smartcut
+
+    src_mkv = tmp_path / "src.mkv"
+    out_mkv = tmp_path / "out.mkv"
+    # Tiny 3-second HEVC clip with source SEI carrying numa-pools=32 and frame-threads=6.
+    # Cut mid-GOP (0.5s and 1.5s on a 1s keyint) so smartcut must re-encode with libx265.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=2:keyint=24:min-keyint=24:numa-pools=32:frame-threads=6:rc-lookahead=40",
+            "-c:a",
+            "aac",
+            str(src_mkv),
+        ],
+        check=True,
+    )
+    capfd.readouterr()
+    monkeypatch.setenv("CLEANFLIX_CPU_THREADS", "4")
+    assert _try_smartcut(src_mkv, [(0.0, 0.5), (1.5, 3.0)], out_mkv) is True
+    assert out_mkv.exists() and out_mkv.stat().st_size > 0
+    captured = capfd.readouterr()
+    combined = captured.out + captured.err
+    assert "Thread pool created using 4 threads" in combined, combined
+    assert "frame threads / pool features       : 2" in combined, combined
+    assert "Lookahead / bframes / badapt        : 20" in combined, combined
