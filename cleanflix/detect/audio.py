@@ -196,36 +196,45 @@ def transcribe_words_whisper(
                 cpu_threads=cpu_budget(),
             )
             if clip_windows:
-                decode_opts: dict = {
-                    "vad_filter": False,
-                    "clip_timestamps": [t for s, e in clip_windows for t in (s, e)],
-                }
+                from faster_whisper.audio import decode_audio
+
+                # Each window as its own slice: clip_timestamps over the file builds features for the whole
+                # film, which with torch loaded overran the pod's 8 GiB
+                sr = 16000
+                audio = decode_audio(str(wav_path), sampling_rate=sr)
+                total_dur = max(1.0, len(audio) / sr)
+                runs = [
+                    (s, audio[round(s * sr) : round(e * sr)], {"vad_filter": False}) for s, e in clip_windows
+                ]
             else:
-                decode_opts = {"vad_filter": True, "vad_parameters": {"min_silence_duration_ms": 400}}
-            segments, info = model.transcribe(
-                str(wav_path),
-                word_timestamps=True,
-                language="en",
-                **decode_opts,
-            )
-            total_dur = max(1.0, float(getattr(info, "duration", 1.0) or 1.0))
+                total_dur = 0.0
+                runs = [
+                    (
+                        0.0,
+                        str(wav_path),
+                        {"vad_filter": True, "vad_parameters": {"min_silence_duration_ms": 400}},
+                    )
+                ]
             words: list[TimedWord] = []
-            for seg in segments:
-                if seg.words:
-                    for w in seg.words:
-                        txt = (w.word or "").strip()
-                        if txt:
-                            words.append(
-                                TimedWord(
-                                    word=txt,
-                                    start_sec=float(w.start),
-                                    end_sec=float(w.end),
-                                    probability=float(getattr(w, "probability", 0.9) or 0.9),
+            for offset, source, decode_opts in runs:
+                segments, info = model.transcribe(source, word_timestamps=True, language="en", **decode_opts)
+                total_dur = total_dur or max(1.0, float(getattr(info, "duration", 1.0) or 1.0))
+                for seg in segments:
+                    if seg.words:
+                        for w in seg.words:
+                            txt = (w.word or "").strip()
+                            if txt:
+                                words.append(
+                                    TimedWord(
+                                        word=txt,
+                                        start_sec=offset + float(w.start),
+                                        end_sec=offset + float(w.end),
+                                        probability=float(getattr(w, "probability", 0.9) or 0.9),
+                                    )
                                 )
-                            )
-                if progress_cb:
-                    frac = min(0.95, float(seg.end) / total_dur)
-                    progress_cb(frac, f"Transcribing audio ({int(frac * 100)}%)")
+                    if progress_cb:
+                        frac = min(0.95, (offset + float(seg.end)) / total_dur)
+                        progress_cb(frac, f"Transcribing audio ({int(frac * 100)}%)")
 
             version_tag = f"faster-whisper:{settings.whisper_model}:{device}"
             del model

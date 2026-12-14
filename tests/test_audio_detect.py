@@ -310,6 +310,40 @@ def test_whisper_redecodes_chunks_cohere_did_not_transcribe_as_english(monkeypat
     assert version == "cohere"
 
 
+def test_whisper_redecodes_each_window_as_its_own_slice(monkeypatch, tmp_path: Path) -> None:
+    # clip_timestamps over a whole film built features for all of it and the pod was OOM-killed
+    import types
+    import wave
+
+    import faster_whisper
+
+    wav_path = tmp_path / "film.wav"
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000 * 60)
+    sources: list = []
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, source, **kwargs):
+            sources.append((source, kwargs))
+            word = types.SimpleNamespace(word=" Shit", start=0.5, end=0.8, probability=0.9)
+            seg = types.SimpleNamespace(words=[word], end=1.0)
+            return iter([seg]), types.SimpleNamespace(duration=len(source) / 16000)
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisper)
+    monkeypatch.setattr(audio, "_preload_venv_cuda_libs", lambda: None)
+    monkeypatch.setattr(audio, "select_inference_device", lambda *a, **k: "cpu")
+    words, _ = audio.transcribe_words_whisper(wav_path, Settings(), clip_windows=[(10.0, 15.0), (40.0, 42.0)])
+    assert [len(s) for s, _ in sources] == [5 * 16000, 2 * 16000]
+    assert all("clip_timestamps" not in kw and kw["vad_filter"] is False for _, kw in sources)
+    assert [(w.start_sec, w.end_sec) for w in words] == [(10.5, 10.8), (40.5, 40.8)]
+
+
 def test_non_english_letters_mark_a_chunk_for_redecode() -> None:
     assert audio._NON_ENGLISH_RE.search("Jesus luźvot dwa jonimanie")
     assert audio._NON_ENGLISH_RE.search("昨夜、この動物園より")
