@@ -277,7 +277,11 @@ def hits_from_srt_cues(cues: list[SrtCue], matcher: ProfanityMatcher) -> list[Au
     return hits
 
 
-def _speech_runs(words: list[TimedWord], max_gap_sec: float = 1.5) -> list[tuple[int, int]]:
+# Longest pause a phrase may contain: a drawn-out "Oh... my... God" spans ~2.5 s, unrelated words far more
+PHRASE_GAP_SEC = 3.0
+
+
+def _speech_runs(words: list[TimedWord], max_gap_sec: float = PHRASE_GAP_SEC) -> list[tuple[int, int]]:
     """Index ranges of words with no long silence between them; phrases never span a gap or clip boundary."""
     runs: list[tuple[int, int]] = []
     start = 0
@@ -373,7 +377,7 @@ def _merge_windows(windows: list[tuple[float, float]]) -> list[tuple[float, floa
     merged: list[tuple[float, float]] = []
     for s, e in sorted(windows):
         # Clips closer than the phrase gap merge, so no phrase is assembled across two separate clips
-        if merged and s <= merged[-1][1] + 1.5:
+        if merged and s <= merged[-1][1] + PHRASE_GAP_SEC:
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
         else:
             merged.append((s, e))

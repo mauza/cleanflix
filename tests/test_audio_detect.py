@@ -231,3 +231,14 @@ def test_hyphenated_compounds_do_not_pair_with_their_root(monkeypatch, tmp_path:
 def test_tag_only_line_leaves_no_blank_line_inside_a_cue() -> None:
     cues = audio.parse_srt_text("1\n00:00:01,000 --> 00:00:03,000\nHello\n{\\an8}\nthere\n")
     assert cues[0].text == "Hello\nthere"
+
+
+def test_drawn_out_phrase_with_pauses_is_still_one_hit(monkeypatch, tmp_path: Path) -> None:
+    """Deadpool (2016) at 1616 s: "Oh, my God." spans 2.5 s of Whisper word timing."""
+    words = [
+        TimedWord("Oh,", 1615.56, 1615.9),
+        TimedWord("my", 1617.6, 1617.8),
+        TimedWord("God.", 1617.8, 1618.08),
+    ]
+    hits = _run(monkeypatch, tmp_path, [], words, [])
+    assert [(h.matched_term, h.start_sec, h.end_sec) for h in hits] == [("oh my god", 1615.56, 1618.08)]
