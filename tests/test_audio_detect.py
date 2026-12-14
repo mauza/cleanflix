@@ -262,3 +262,10 @@ def test_british_spellings_are_caught_and_pair_with_american_subtitles(monkeypat
         [],
     )
     assert [(h.start_sec, h.source) for h in hits if h.category == mild] == [(5.6, "both")]
+
+
+def test_romanized_japanese_verb_endings_are_not_the_s_word() -> None:
+    m = ProfanityMatcher()
+    assert _terms("wakarimashita itasimashite hajimemashite") == []
+    assert [c for _, c in _terms("shite bullshitter")] == [ProfanityCategory.S_WORD] * 2
+    assert m.scrub_text("Wakarimashita, shite.", {ProfanityCategory.S_WORD}) == "Wakarimashita, s****."

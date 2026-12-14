@@ -176,6 +176,14 @@ STEM_TERMS: dict[str, ProfanityCategory] = {
     "shit": ProfanityCategory.S_WORD,
 }
 STEM_EXCEPTIONS = {"shiitake", "shitake"}
+# Romanized Japanese verb endings inside a word ("wakarimashita", "hajimemashite"); a bare "shite" still matches
+_ROMAJI_SHIT_RE = re.compile(r"[a-z]shit[ae]")
+
+
+def _is_stem_exception(tok: str) -> bool:
+    return tok in STEM_EXCEPTIONS or bool(_ROMAJI_SHIT_RE.search(tok))
+
+
 _SEVERITY_ORDER = [
     ProfanityCategory.CUSTOM,
     ProfanityCategory.SLUR,
@@ -292,7 +300,7 @@ class ProfanityMatcher:
             cat = self.single_terms.get(cand)
             if cat is not None:
                 return cand, cat
-        if tok not in STEM_EXCEPTIONS:
+        if not _is_stem_exception(tok):
             for stem, cat in STEM_TERMS.items():
                 if stem in tok and stem not in self.allow:
                     return tok, cat
@@ -343,7 +351,8 @@ class ProfanityMatcher:
 
         def _mask(m: re.Match[str]) -> str:
             raw = m.group(0)
-            if normalize_token(raw) in self.allow | STEM_EXCEPTIONS:
+            tok = normalize_token(raw)
+            if tok in self.allow or _is_stem_exception(tok):
                 return raw
             if len(raw) <= 2:
                 return "*" * len(raw)
