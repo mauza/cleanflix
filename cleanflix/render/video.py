@@ -240,30 +240,22 @@ def _ffmpeg_cut_segments(
     # Filtergraph approach cleanly handles frame-accurate trims + smooth audio crossfades
     # For very many segments (>25), concat demuxer avoids huge filtergraphs
     if len(keep_segments) <= 20:
+        # Fade audio out/in at each join instead of acrossfade: overlapping crossfades shorten the audio by
+        # the fade length per cut while video stays full length, drifting lip sync further after every cut
+        fade_sec = max(0.01, min(0.1, audio_crossfade_ms / 2000.0))
+        n_seg = len(keep_segments)
         filter_parts: list[str] = []
         for idx, (s, e) in enumerate(keep_segments):
+            d = min(fade_sec, (e - s) * 0.25)
+            fades = ""
+            if idx > 0:
+                fades += f",afade=t=in:d={d:.3f}"
+            if idx < n_seg - 1:
+                fades += f",afade=t=out:st={max(0.0, e - s - d):.3f}:d={d:.3f}"
             filter_parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}]")
-            filter_parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{idx}]")
-
-        v_inputs = "".join(f"[v{i}]" for i in range(len(keep_segments)))
-        filter_parts.append(f"{v_inputs}concat=n={len(keep_segments)}:v=1:a=0[vout]")
-
-        # Chain audio segments with short crossfade (or direct concat if only 1 segment)
-        if len(keep_segments) == 1:
-            filter_parts.append("[a0]anull[aout]")
-        else:
-            xfade_sec = max(0.02, min(0.25, audio_crossfade_ms / 1000.0))
-            cur_label = "a0"
-            for idx in range(1, len(keep_segments)):
-                next_label = f"ax{idx}" if idx < len(keep_segments) - 1 else "aout"
-                # Ensure crossfade never exceeds segment length
-                seg_dur = min(
-                    keep_segments[idx - 1][1] - keep_segments[idx - 1][0],
-                    keep_segments[idx][1] - keep_segments[idx][0],
-                )
-                d = min(xfade_sec, max(0.01, seg_dur * 0.25))
-                filter_parts.append(f"[{cur_label}][a{idx}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{next_label}]")
-                cur_label = next_label
+            filter_parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{fades}[a{idx}]")
+        av_inputs = "".join(f"[v{i}][a{i}]" for i in range(n_seg))
+        filter_parts.append(f"{av_inputs}concat=n={n_seg}:v=1:a=1[vout][aout]")
 
         filter_complex = ";".join(filter_parts)
         audio_enc = (

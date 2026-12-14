@@ -95,7 +95,6 @@ class CleanFlixWorker:
                     media,
                     self.settings,
                     skip_visual=bool(payload.get("skip_visual", False)),
-                    force_visual=bool(payload.get("force_visual", False)),
                     custom_block_words=profile.custom_block_words,
                     custom_allow_words=profile.custom_allow_words,
                     progress_cb=_det_cb,

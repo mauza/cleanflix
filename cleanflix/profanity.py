@@ -67,8 +67,11 @@ DEFAULT_LEXICON: dict[ProfanityCategory, tuple[str, ...]] = {
         "goddamnit",
         "god damn",
         "god dammit",
+        "goddamned",
+        "goddam",
+        "jesus",
+        "christ",
         "jesus christ",
-        "jesus fucking christ",
         "christ almighty",
         "for christ's sake",
         "for christs sake",
@@ -80,17 +83,21 @@ DEFAULT_LEXICON: dict[ProfanityCategory, tuple[str, ...]] = {
         "cock",
         "cocks",
         "cocksucker",
+        "cocksuckers",
         "cocksucking",
         "dick",
         "dicks",
         "dickhead",
+        "dickheads",
         "pussy",
         "pussies",
         "tits",
         "titties",
         "boobs",
         "blowjob",
+        "blow job",
         "handjob",
+        "hand job",
         "whore",
         "whores",
         "slut",
@@ -130,8 +137,10 @@ DEFAULT_LEXICON: dict[ProfanityCategory, tuple[str, ...]] = {
         "crap",
         "crappy",
         "prick",
+        "pricks",
         "douche",
         "douchebag",
+        "douchebags",
         "skank",
     ),
 }
@@ -149,9 +158,29 @@ CONTEXT_SENSITIVE_TERMS = {
     "jesus christ",
     "for god's sake",
     "bitch",
+    "jesus",
+    "christ",
 }
 
+# Any token containing these stems is that category ("fuckface", "unfuckingbelievable", "shitstorm")
+STEM_TERMS: dict[str, ProfanityCategory] = {
+    "fuck": ProfanityCategory.F_WORD,
+    "shit": ProfanityCategory.S_WORD,
+}
+STEM_EXCEPTIONS = {"shiitake", "shitake"}
+_SEVERITY_ORDER = [
+    ProfanityCategory.CUSTOM,
+    ProfanityCategory.SLUR,
+    ProfanityCategory.F_WORD,
+    ProfanityCategory.S_WORD,
+    ProfanityCategory.SEXUAL_LANGUAGE,
+    ProfanityCategory.BLASPHEMY,
+    ProfanityCategory.MILD,
+]
+
 _TOKEN_CLEAN_RE = re.compile(r"[^a-z0-9']+")
+# Hyphens, dashes, slashes and ellipses join words in transcripts ("fucked-up", "shit—run", "fuck...no")
+_TOKEN_SPLIT_RE = re.compile(r"[-\u2010-\u2015/\u2026]|\.{2,}")
 
 
 @dataclass(frozen=True)
@@ -164,7 +193,9 @@ class LexiconMatch:
 
 
 def normalize_token(word: str) -> str:
-    return _TOKEN_CLEAN_RE.sub("", word.lower()).strip("'")
+    # Curly apostrophes must not vanish ("he\u2019ll" is not "hell")
+    word = word.lower().replace("\u2019", "'").replace("\u2018", "'")
+    return _TOKEN_CLEAN_RE.sub("", word).strip("'")
 
 
 class ProfanityMatcher:
@@ -176,6 +207,7 @@ class ProfanityMatcher:
         custom_allow_words: list[str] | None = None,
     ) -> None:
         allow = {w.strip().lower() for w in (custom_allow_words or []) if w.strip()}
+        self.allow = {normalize_token(w) for w in allow}
         self.single_terms: dict[str, ProfanityCategory] = {}
         self.phrase_terms: dict[tuple[str, ...], ProfanityCategory] = {}
 
@@ -230,20 +262,53 @@ class ProfanityMatcher:
             if matched:
                 continue
 
-            tok = norm[i]
-            cat = self.single_terms.get(tok)
-            if cat is not None:
+            hit = self._match_word(words[i])
+            if hit is not None:
+                term, cat = hit
                 matches.append(
                     LexiconMatch(
                         start_idx=i,
                         end_idx=i + 1,
-                        matched_term=tok,
+                        matched_term=term,
                         category=cat,
-                        needs_context_check=tok in CONTEXT_SENSITIVE_TERMS,
+                        needs_context_check=term in CONTEXT_SENSITIVE_TERMS,
                     )
                 )
             i += 1
         return matches
+
+    def _lookup(self, tok: str) -> tuple[str, ProfanityCategory] | None:
+        if not tok or tok in self.allow:
+            return None
+        for cand in (tok, tok.removesuffix("'s")):
+            cat = self.single_terms.get(cand)
+            if cat is not None:
+                return cand, cat
+        if tok not in STEM_EXCEPTIONS:
+            for stem, cat in STEM_TERMS.items():
+                if stem in tok and stem not in self.allow:
+                    return tok, cat
+        return None
+
+    def _match_word(self, word: str) -> tuple[str, ProfanityCategory] | None:
+        """Match one transcript word, including possessives, stems and hyphen/dash-joined compounds.
+
+        Joined words are split before matching ("He's...hit" is not "he'shit"); the most severe part wins so a
+        category the profile keeps cannot hide one it mutes ("Shit\u2014fuck").
+        """
+        norm_parts = [n for n in (normalize_token(p) for p in _TOKEN_SPLIT_RE.split(word)) if n]
+        # Joined spellings of lexicon words first: "god-damn" is "goddamn", "blow-job" is "blow job"
+        joined = "".join(norm_parts)
+        if joined not in self.allow and joined in self.single_terms:
+            return joined, self.single_terms[joined]
+        if len(norm_parts) > 1 and tuple(norm_parts) in self.phrase_terms:
+            return " ".join(norm_parts), self.phrase_terms[tuple(norm_parts)]
+        hits = [h for h in (self._lookup(n) for n in norm_parts or [normalize_token(word)]) if h is not None]
+        if not hits:
+            return None
+        term, cat = min(hits, key=lambda h: _SEVERITY_ORDER.index(h[1]))
+        # A stem compound keeps its joined spelling ("shit-box" is "shitbox", not a second "shit")
+        return (joined if len(norm_parts) > 1 and cat in STEM_TERMS.values() else term), cat
 
     def scrub_text(self, text: str, active_categories: set[ProfanityCategory]) -> str:
         """Replace matched profanity in subtitle text with masked characters (e.g. f***)."""
@@ -256,7 +321,10 @@ class ProfanityMatcher:
                 terms.append(re.escape(term))
         for parts, cat in self.phrase_terms.items():
             if cat in active_categories:
-                terms.append(r"\s+".join(re.escape(p) for p in parts))
+                terms.append(r"[\s,.!?;:\-]+".join(re.escape(p) for p in parts))
+        for stem, cat in STEM_TERMS.items():
+            if cat in active_categories and stem not in self.allow:
+                terms.append(rf"\w*{stem}\w*")
 
         if not terms:
             return text
@@ -267,6 +335,8 @@ class ProfanityMatcher:
 
         def _mask(m: re.Match[str]) -> str:
             raw = m.group(0)
+            if normalize_token(raw) in self.allow | STEM_EXCEPTIONS:
+                return raw
             if len(raw) <= 2:
                 return "*" * len(raw)
             return raw[0] + ("*" * (len(raw) - 1))

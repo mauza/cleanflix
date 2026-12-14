@@ -265,3 +265,40 @@ def test_render_zero_edits_aac_5_1_remux_uses_mka(tmp_path: Path) -> None:
     probe = ffprobe_media(out)
     assert probe.audio_streams[0].codec_name == "aac"
     assert probe.audio_streams[0].channels == 6
+
+
+def _stream_seconds(path: Path, selector: str) -> float:
+    """Decoded length of the first audio ('a') or video ('v') stream, from its last packet end time."""
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            f"{selector}:0",
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ends = [float(p) + float(d) for p, d in (ln.split(",")[:2] for ln in res.stdout.split()) if p and d]
+    return max(ends)
+
+
+def test_ffmpeg_cut_fallback_keeps_audio_and_video_the_same_length(tmp_path: Path) -> None:
+    """Dolby Vision always takes this path: per-cut audio shortening would drift lip sync after every cut."""
+    from cleanflix.render.video import _ffmpeg_cut_segments
+
+    src = _make_synthetic_video(tmp_path / "src.mkv", duration_sec=12, channels=2)
+    out = tmp_path / "cut.mkv"
+    keeps = [(0.0, 2.0), (3.0, 5.0), (6.0, 8.0), (9.0, 12.0)]
+    _ffmpeg_cut_segments(src, ffprobe_media(src), keeps, out, tmp_path, audio_crossfade_ms=150)
+
+    video_s, audio_s = _stream_seconds(out, "v"), _stream_seconds(out, "a")
+    assert abs(video_s - 9.0) < 0.1
+    assert abs(audio_s - video_s) < 0.05, f"audio {audio_s:.3f}s vs video {video_s:.3f}s"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
 import uuid
@@ -22,7 +23,7 @@ from cleanflix.media_io import (
     pick_text_subtitle_stream,
 )
 from cleanflix.models import AudioHit
-from cleanflix.profanity import ProfanityMatcher
+from cleanflix.profanity import CONTEXT_SENSITIVE_TERMS, LexiconMatch, ProfanityMatcher
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ _SRT_TIME_RE = re.compile(
     r"(?P<eh>\d{2}):(?P<em>\d{2}):(?P<es>\d{2})[,.](?P<ems>\d{3})"
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>|\{[^}]+\}")
+# SDH captions: "[gun cocks]", "(music playing)", and "DICK:" speaker labels are not dialogue
+_SDH_RE = re.compile(
+    r"\[[^\]]*\]|\([^)]*\)|(?<![\w'])(?:(?:MR|MRS|MS|DR|SR|JR|LT|SGT|GEN|REV|ST)\. )?[A-Z][A-Z0-9'-]+(?: [A-Z0-9][A-Z0-9'-]*)*:(?=\s)"
+)
 
 
 @dataclass
@@ -73,8 +78,9 @@ def parse_srt_text(content: str) -> list[SrtCue]:
             + int(m.group("es"))
             + int(m.group("ems")) / 1000.0
         )
-        raw_text = " ".join(lines[time_line_idx + 1 :])
-        clean_text = _HTML_TAG_RE.sub("", raw_text).strip()
+        # Keep line breaks: a speaker label on one line must not join words from the line above
+        tag_free = (_HTML_TAG_RE.sub("", ln).strip() for ln in lines[time_line_idx + 1 :])
+        clean_text = "\n".join(ln for ln in tag_free if ln)
         if clean_text:
             cues.append(SrtCue(start_sec=start, end_sec=end, text=clean_text))
     return cues
@@ -163,8 +169,12 @@ def transcribe_words_whisper(
     wav_path: Path,
     settings: Settings,
     progress_cb: Callable[[float, str], None] | None = None,
+    clip_windows: list[tuple[float, float]] | None = None,
 ) -> tuple[list[TimedWord], str]:
-    """Run faster-whisper with word-level timestamps (CUDA with automatic CPU fallback)."""
+    """Run faster-whisper with word-level timestamps (CUDA with automatic CPU fallback).
+
+    With clip_windows, re-decode only those spans with VAD off (VAD drops short shouted words over music).
+    """
     _preload_venv_cuda_libs()
     from faster_whisper import WhisperModel
 
@@ -184,12 +194,18 @@ def transcribe_words_whisper(
                 compute_type=compute_type,
                 cpu_threads=cpu_budget(),
             )
+            if clip_windows:
+                decode_opts: dict = {
+                    "vad_filter": False,
+                    "clip_timestamps": [t for s, e in clip_windows for t in (s, e)],
+                }
+            else:
+                decode_opts = {"vad_filter": True, "vad_parameters": {"min_silence_duration_ms": 400}}
             segments, info = model.transcribe(
                 str(wav_path),
                 word_timestamps=True,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 400},
                 language="en",
+                **decode_opts,
             )
             total_dur = max(1.0, float(getattr(info, "duration", 1.0) or 1.0))
             words: list[TimedWord] = []
@@ -231,7 +247,7 @@ def hits_from_srt_cues(cues: list[SrtCue], matcher: ProfanityMatcher) -> list[Au
     """Estimate word timestamps proportionally inside SRT cues (fallback or cross-check)."""
     hits: list[AudioHit] = []
     for cue in cues:
-        tokens = cue.text.split()
+        tokens = _SDH_RE.sub(" ", cue.text).split()
         if not tokens:
             continue
         matches = matcher.match_tokens(tokens)
@@ -261,31 +277,131 @@ def hits_from_srt_cues(cues: list[SrtCue], matcher: ProfanityMatcher) -> list[Au
     return hits
 
 
-def disambiguate_hits_with_llm(hits: list[AudioHit], settings: Settings) -> None:
+def _speech_runs(words: list[TimedWord], max_gap_sec: float = 1.5) -> list[tuple[int, int]]:
+    """Index ranges of words with no long silence between them; phrases never span a gap or clip boundary."""
+    runs: list[tuple[int, int]] = []
+    start = 0
+    for i in range(1, len(words) + 1):
+        if i == len(words) or words[i].start_sec - words[i - 1].end_sec > max_gap_sec:
+            runs.append((start, i))
+            start = i
+    return runs
+
+
+def hits_from_words(words: list[TimedWord], matcher: ProfanityMatcher) -> list[AudioHit]:
+    hits: list[AudioHit] = []
+    matches = [
+        LexiconMatch(m.start_idx + rs, m.end_idx + rs, m.matched_term, m.category, m.needs_context_check)
+        for rs, re_ in _speech_runs(words)
+        for m in matcher.match_tokens([w.word for w in words[rs:re_]])
+    ]
+    for m in matches:
+        span = words[m.start_idx : m.end_idx]
+        ctx_s = max(0, m.start_idx - 10)
+        ctx_e = min(len(words), m.end_idx + 10)
+        avg_conf = sum(w.probability for w in span) / max(1, len(span))
+        hits.append(
+            AudioHit(
+                id=f"a-{uuid.uuid4().hex[:8]}",
+                start_sec=round(span[0].start_sec, 3),
+                end_sec=round(max(span[-1].end_sec, span[0].start_sec + 0.15), 3),
+                word=" ".join(w.word for w in span),
+                matched_term=m.matched_term,
+                category=m.category,
+                confidence=round(min(1.0, max(0.3, avg_conf)), 3),
+                context_text=" ".join(w.word for w in words[ctx_s:ctx_e]),
+                source="whisper",
+            )
+        )
+    return hits
+
+
+def match_srt_to_whisper(
+    srt_hits: list[AudioHit],
+    whisper_hits: list[AudioHit],
+    max_gap_sec: float = 2.5,
+    adopt_timing: bool = False,
+) -> list[AudioHit]:
+    """Pair subtitle hits with Whisper hits of the same word, closest pairs first; return the unpaired subtitle hits.
+
+    One-to-one, so "Fuck! Fuck! Fuck!" that Whisper heard once still yields three mutes. With adopt_timing the
+    subtitle hit takes the Whisper word's timestamps (used for the re-decode pass).
+    """
+    pairs = sorted(
+        (abs(wh.start_sec - sh.start_sec), si, wi)
+        for si, sh in enumerate(srt_hits)
+        for wi, wh in enumerate(whisper_hits)
+        if _same_word(sh, wh) and abs(wh.start_sec - sh.start_sec) <= max_gap_sec
+    )
+    used_s: set[int] = set()
+    used_w: set[int] = set()
+    for _, si, wi in pairs:
+        if si in used_s or wi in used_w:
+            continue
+        used_s.add(si)
+        used_w.add(wi)
+        sh, wh = srt_hits[si], whisper_hits[wi]
+        if adopt_timing:
+            sh.start_sec, sh.end_sec, sh.source = wh.start_sec, wh.end_sec, "both"
+            sh.confidence = max(sh.confidence, wh.confidence)
+        else:
+            wh.source = "both"
+            wh.confidence = min(1.0, wh.confidence + 0.1)
+    return [sh for si, sh in enumerate(srt_hits) if si not in used_s]
+
+
+# Endings that make spelling/inflection variants of one word ("fuckin"/"fucking", "goddamn"/"goddammit"),
+# unlike compound endings ("shit"/"shitbox", "fuck"/"fuckboy")
+_INFLECTIONS = {"", "s", "es", "ies", "y", "ed", "er", "ers", "in", "ing", "g", "n", "it", "nit", "mit"}
+
+
+def _same_word(a: AudioHit, b: AudioHit) -> bool:
+    """Same swear up to spelling/inflection ("fuckin"/"fucking", "god damn"/"goddamn", "bitch"/"bitches").
+
+    A shorter word never stands in for a longer phrase or compound ("Jesus" for "Jesus Christ", "shit" for
+    "bullshit"), so the unheard one still gets re-decoded.
+    """
+    if a.category != b.category:
+        return False
+    x, y = a.matched_term, b.matched_term
+    nx, ny = re.sub(r"[\s']+", "", x), re.sub(r"[\s']+", "", y)
+    stem = os.path.commonprefix([nx, ny])
+    return nx == ny or (len(stem) >= 3 and {nx[len(stem) :], ny[len(stem) :]} <= _INFLECTIONS)
+
+
+def _merge_windows(windows: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for s, e in sorted(windows):
+        # Clips closer than the phrase gap merge, so no phrase is assembled across two separate clips
+        if merged and s <= merged[-1][1] + 1.5:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def disambiguate_hits_with_llm(hits: list[AudioHit], settings: Settings, batch_size: int = 20) -> None:
     """Use the local LLM to flag benign uses of context-sensitive terms in-place."""
     if not settings.vlm_enabled or not hits:
         return
-    # Only query context-sensitive words to keep latency tiny
-    candidates = [
-        h
-        for h in hits
-        if h.matched_term
-        in {"ass", "hell", "damn", "cock", "dick", "pussy", "oh god", "oh my god", "jesus christ", "bitch"}
-    ]
-    if not candidates:
-        return
+    candidates = [h for h in hits if h.matched_term in CONTEXT_SENSITIVE_TERMS]
+    for i in range(0, len(candidates), batch_size):
+        _disambiguate_batch(candidates[i : i + batch_size], settings)
 
+
+def _disambiguate_batch(candidates: list[AudioHit], settings: Settings) -> None:
     payload_items = [
         {"id": h.id, "word": h.word, "category": h.category.value, "context": h.context_text}
-        for h in candidates[:60]
+        for h in candidates
     ]
     prompt = (
         "You are classifying dialogue lines from a movie/TV show for a VidAngel-style profanity filter.\n"
         "For each item, decide if the flagged word is genuinely profanity/blasphemy/crude sexual language "
-        "(filter=true) or a benign/literal usage such as a proper name ('Dick Tracy'), an animal ('rooster/cock', "
-        "'donkey/ass'), genuine religious prayer/reference, or harmless idiom (filter=false).\n"
-        "Exclamations like 'Oh God', 'Oh my God' or 'Jesus Christ' said in surprise, pain or frustration "
-        "ARE blasphemy (filter=true); only an actual prayer or literal talk about God/Jesus is benign.\n"
+        "(filter=true) or a literal, non-profane usage (filter=false): a proper name ('Dick Tracy'), an animal "
+        "('rooster/cock', 'donkey/ass'), or genuine prayer / literal talk about God or Jesus.\n"
+        "Profane idioms ARE profanity (filter=true): 'what the hell', 'go to hell', 'kick ass', 'damn good', "
+        "'pain in the ass'. Exclamations like 'Jesus!', 'Oh God', 'Oh my God' or 'Jesus Christ' said in "
+        "surprise, pain or frustration ARE blasphemy (filter=true). When unsure, filter=true.\n"
         'Return ONLY valid JSON: {"decisions": [{"id": "...", "filter": true/false, "reason": "short"}]}.\n\n'
         f"Items:\n{json.dumps(payload_items)}"
     )
@@ -383,30 +499,13 @@ def detect_audio_profanity(
 
     whisper_hits: list[AudioHit] = []
     version_tag = "srt-only"
+    whisper_ran = False
 
     if use_whisper:
         try:
             words, version_tag = transcribe_words_whisper(wav_path, settings, progress_cb=progress_cb)
-            matches = matcher.match_tokens([w.word for w in words])
-            for m in matches:
-                span = words[m.start_idx : m.end_idx]
-                ctx_s = max(0, m.start_idx - 5)
-                ctx_e = min(len(words), m.end_idx + 5)
-                context = " ".join(w.word for w in words[ctx_s:ctx_e])
-                avg_conf = sum(w.probability for w in span) / max(1, len(span))
-                whisper_hits.append(
-                    AudioHit(
-                        id=f"a-{uuid.uuid4().hex[:8]}",
-                        start_sec=round(span[0].start_sec, 3),
-                        end_sec=round(max(span[-1].end_sec, span[0].start_sec + 0.15), 3),
-                        word=" ".join(w.word for w in span),
-                        matched_term=m.matched_term,
-                        category=m.category,
-                        confidence=round(min(1.0, max(0.3, avg_conf)), 3),
-                        context_text=context,
-                        source="whisper",
-                    )
-                )
+            whisper_hits = hits_from_words(words, matcher)
+            whisper_ran = True
         except ImportError:
             log.warning("faster-whisper not installed; falling back to subtitle-based profanity detection")
         except Exception as exc:
@@ -414,21 +513,31 @@ def detect_audio_profanity(
 
     # Merge Whisper + SRT hits (prefer Whisper exact word boundaries; mark corroboration as "both")
     merged: list[AudioHit] = list(whisper_hits)
-    for sh in srt_hits:
-        overlapping = [
-            wh
-            for wh in merged
-            if abs(wh.start_sec - sh.start_sec) <= 2.5 and wh.matched_term == sh.matched_term
-        ]
-        if overlapping:
-            overlapping[0].source = "both"
-            overlapping[0].confidence = min(1.0, overlapping[0].confidence + 0.1)
-        elif not whisper_hits:
-            merged.append(sh)
-        else:
+    srt_only = match_srt_to_whisper(srt_hits, whisper_hits)
+    if srt_only and whisper_ran:
+        # Whisper's full pass missed these: re-decode just those spans without VAD to get real word times
+        try:
+            windows = _merge_windows([(max(0.0, h.start_sec - 2.0), h.end_sec + 2.0) for h in srt_only])
+            words, _ = transcribe_words_whisper(wav_path, settings, clip_windows=windows)
+            # Words the full pass already muted are not candidates for the missed ones
+            redecoded = [
+                rh
+                for rh in hits_from_words(words, matcher)
+                if not any(
+                    _same_word(wh, rh) and wh.start_sec < rh.end_sec and rh.start_sec < wh.end_sec
+                    for wh in whisper_hits
+                )
+            ]
+            still_missed = match_srt_to_whisper(srt_only, redecoded, adopt_timing=True)
+            merged += [h for h in srt_only if h not in still_missed]
+            srt_only = still_missed
+        except Exception as exc:
+            log.warning("Whisper re-decode of subtitle-only hits failed: %s", exc)
+    for sh in srt_only:
+        if whisper_ran:
             # Keep high-severity SRT hit missed by Whisper (e.g. whispered/overlapping speech)
             sh.confidence = 0.62
-            merged.append(sh)
+        merged.append(sh)
 
     merged.sort(key=lambda h: h.start_sec)
     disambiguate_hits_with_llm(merged, settings)

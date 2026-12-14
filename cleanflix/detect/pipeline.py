@@ -20,7 +20,6 @@ def run_detection(
     settings: Settings,
     *,
     skip_visual: bool = False,
-    force_visual: bool = False,
     use_whisper: bool = True,
     custom_block_words: list[str] | None = None,
     custom_allow_words: list[str] | None = None,
@@ -87,7 +86,6 @@ def run_detection(
                 settings=settings,
                 media_id_safe=media_id_safe,
                 advisory=advisory,
-                force_scan=force_visual,
                 progress_cb=_vis_cb,
             )
 

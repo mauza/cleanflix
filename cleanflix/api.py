@@ -52,7 +52,6 @@ class EnqueueJobRequest(BaseModel):
     profile_id: str = "default"
     force_now: bool = True
     skip_visual: bool = False
-    force_visual: bool = False
     publish_to_plex: bool = True
 
 
@@ -523,7 +522,6 @@ def create_app(
             payload={
                 "media": media.model_dump(mode="json"),
                 "skip_visual": req.skip_visual,
-                "force_visual": req.force_visual,
                 "publish_to_plex": req.publish_to_plex,
             },
         )

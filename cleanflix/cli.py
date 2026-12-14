@@ -60,7 +60,6 @@ def _cmd_detect(args: argparse.Namespace) -> int:
         media,
         settings,
         skip_visual=args.skip_visual,
-        force_visual=args.force_visual,
         use_whisper=not args.srt_only,
         progress_cb=_progress_printer,
     )
@@ -122,7 +121,6 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         media,
         settings,
         skip_visual=args.skip_visual,
-        force_visual=args.force_visual,
         use_whisper=not args.srt_only,
         progress_cb=_progress_printer,
     )
@@ -172,7 +170,6 @@ def main(argv: list[str] | None = None) -> int:
     p_det.add_argument("--kind", choices=["movie", "episode"])
     p_det.add_argument("--imdb-id")
     p_det.add_argument("--skip-visual", action="store_true")
-    p_det.add_argument("--force-visual", action="store_true")
     p_det.add_argument("--srt-only", action="store_true")
     p_det.add_argument("--no-vlm", action="store_true")
     p_det.set_defaults(func=_cmd_detect)
@@ -195,7 +192,6 @@ def main(argv: list[str] | None = None) -> int:
     p_cln.add_argument("--kind", choices=["movie", "episode"])
     p_cln.add_argument("--imdb-id")
     p_cln.add_argument("--skip-visual", action="store_true")
-    p_cln.add_argument("--force-visual", action="store_true")
     p_cln.add_argument("--srt-only", action="store_true")
     p_cln.add_argument("--no-vlm", action="store_true")
     p_cln.add_argument("--no-vocal-sep", action="store_true")

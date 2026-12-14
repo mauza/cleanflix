@@ -31,10 +31,10 @@ EXPOSED_CLASSES = {
     "BUTTOCKS_EXPOSED",
     "ANUS_EXPOSED",
 }
+# BELLY_EXPOSED is left out: it fires on every shirtless beach/fight scene
 PARTIAL_CLASSES = {
     "FEMALE_BREAST_COVERED",
     "BUTTOCKS_COVERED",
-    "BELLY_EXPOSED",
 }
 
 _PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
@@ -280,10 +280,26 @@ def save_blurred_thumbnail(frame_path: Path, out_path: Path) -> None:
         blurred.save(out_path, format="JPEG", quality=78)
 
 
+def _pick_frames(
+    frames: list[tuple[float, Path]], k: int, must_include: set[float] | None = None
+) -> list[tuple[float, Path]]:
+    """Up to k frames: the must-include ones (NudeNet hits) first, the rest spread evenly over the whole window."""
+    if len(frames) <= k:
+        return frames
+    keep = [f for f in frames if must_include and f[0] in must_include]
+    if len(keep) >= k:
+        return [keep[round(i * (len(keep) - 1) / (k - 1))] for i in range(k)]
+    rest = [f for f in frames if f not in keep]
+    n, slots = len(rest), k - len(keep)
+    spread = [rest[round(i * (n - 1) / (slots - 1))] for i in range(slots)] if slots > 1 else [rest[n // 2]]
+    return sorted(keep + spread, key=lambda f: f[0])
+
+
 def verify_window_with_vlm(
     window_frames: list[tuple[float, Path]],
     settings: Settings,
     advisory: AdvisorySummary | None = None,
+    must_include: set[float] | None = None,
 ) -> tuple[VisualCategory, float, str] | None:
     """Send 1-4 contact sheets (up to 16 frames) to the local VLM for semantic scene verification."""
     if not settings.vlm_enabled or not window_frames:
@@ -291,8 +307,7 @@ def verify_window_with_vlm(
 
     # Pack up to 16 frames into up to 4 2x2 contact sheets (respecting limit-mm-per-prompt image:4)
     max_sheets = min(4, settings.vlm_max_images_per_request)
-    stride = max(1, len(window_frames) // (max_sheets * 4))
-    picked = window_frames[::stride][: max_sheets * 4]
+    picked = _pick_frames(window_frames, max_sheets * 4, must_include)
 
     content: list[dict] = []
     hint = ""
@@ -302,7 +317,8 @@ def verify_window_with_vlm(
     prompt = (
         "You are verifying a candidate movie/TV scene for a VidAngel-style family content filter.\n"
         "Each image is a 2x2 contact sheet of chronological frames labeled with timestamps.\n"
-        "Classify the scene into ONE category:\n"
+        "If ANY frame shows objectionable content, classify by the most explicit frame, even if the other "
+        "frames are normal. Classify into ONE category:\n"
         "- explicit_nudity (visible bare breasts, buttocks, or genitalia)\n"
         "- partial_nudity (revealing underwear/lingerie/nudity obscured by sheets or shadows)\n"
         "- sex_explicit (depicted sexual intercourse or explicit sexual act, even under sheets)\n"
@@ -338,7 +354,8 @@ def verify_window_with_vlm(
                 return None
             data = json.loads(m.group(0))
             cat = VisualCategory(data["category"])
-            conf = float(data.get("confidence", 0.8))
+            # A benign verdict without a confidence must not count as a confident one (it trims scene edges)
+            conf = float(data.get("confidence", 0.0 if cat == VisualCategory.FALSE_POSITIVE else 0.8))
             desc = str(data.get("description", "")).strip()
             return cat, max(0.0, min(1.0, conf)), desc
     except Exception as exc:
@@ -346,10 +363,21 @@ def verify_window_with_vlm(
         return None
 
 
-# Coarse sweep: 16 frames 5 s apart = 80 s per VLM call; refinement: 16 consecutive 1 s frames per call
-COARSE_STEP_SEC = 5.0
+# Coarse sweep: 16 frames 3 s apart = 48 s per VLM call; refinement: 16 consecutive 1 s frames per call;
+# edges: 4 s sub-windows (one 2x2 sheet) trim benign footage off each scene's first and last fine window
+COARSE_STEP_SEC = 3.0
 FINE_WINDOW_SEC = 16.0
+EDGE_WINDOW_SEC = 4.0
 MIN_SWEEP_CONFIDENCE = 0.65
+# The coarse pass only nominates spans for refinement, so it trades precision for recall
+MIN_COARSE_CONFIDENCE = 0.45
+# Montages alternate these; adjacent windows of any of them are one scene, labelled by the most severe
+INTIMATE_SEVERITY = {
+    VisualCategory.SEX_EXPLICIT: 4,
+    VisualCategory.EXPLICIT_NUDITY: 3,
+    VisualCategory.SEX_IMPLIED: 2,
+    VisualCategory.PARTIAL_NUDITY: 1,
+}
 
 
 @dataclass
@@ -362,10 +390,54 @@ class SceneHit:
     frame_path: Path
 
 
-def _flagged(verdict: tuple[VisualCategory, float, str] | None) -> bool:
-    return bool(
-        verdict and verdict[0] != VisualCategory.FALSE_POSITIVE and verdict[1] >= MIN_SWEEP_CONFIDENCE
+def _flagged(
+    verdict: tuple[VisualCategory, float, str] | None, min_conf: float = MIN_SWEEP_CONFIDENCE
+) -> bool:
+    return bool(verdict and verdict[0] != VisualCategory.FALSE_POSITIVE and verdict[1] >= min_conf)
+
+
+def _same_scene(a: VisualCategory, b: VisualCategory) -> bool:
+    return a == b or (a in INTIMATE_SEVERITY and b in INTIMATE_SEVERITY)
+
+
+def _trim_scene_edges(
+    hit: SceneHit,
+    frames: list[tuple[float, Path]],
+    frame_step: float,
+    settings: Settings,
+    advisory: AdvisorySummary | None,
+) -> None:
+    """Drop 4 s sub-windows the VLM calls benign from the scene's first and last 16 s window.
+
+    Only a confident false_positive verdict trims; errors and low-confidence verdicts keep the footage cut.
+    """
+    per_sub = max(1, round(EDGE_WINDOW_SEC / frame_step))
+    scene_frames = [(ts, fp) for ts, fp in frames if hit.start_sec <= ts < hit.end_sec]
+    subs = [scene_frames[i : i + per_sub] for i in range(0, len(scene_frames), per_sub)]
+    edge_subs = max(1, round(FINE_WINDOW_SEC / EDGE_WINDOW_SEC))
+
+    def benign(sub: list[tuple[float, Path]]) -> bool:
+        verdict = verify_window_with_vlm(sub, settings, advisory=advisory)
+        return bool(
+            verdict and verdict[0] == VisualCategory.FALSE_POSITIVE and verdict[1] >= MIN_SWEEP_CONFIDENCE
+        )
+
+    # At most edge_subs - 1 per side: the fine pass confirmed each edge window, so one sub-window of it stays
+    lead = 0
+    while lead < min(edge_subs - 1, len(subs) - 1) and benign(subs[lead]):
+        lead += 1
+    trail = 0
+    # The last fine window may be short (end of a span); keep one sub-window of it too
+    last_window = len(scene_frames) % round(FINE_WINDOW_SEC / frame_step) or round(
+        FINE_WINDOW_SEC / frame_step
     )
+    trail_cap = min(edge_subs, -(-last_window // per_sub)) - 1
+    while trail < min(trail_cap, len(subs) - 1 - lead) and benign(subs[-1 - trail]):
+        trail += 1
+    if lead:
+        hit.start_sec = subs[lead][0][0]
+    if trail:
+        hit.end_sec = subs[-1 - trail][-1][0] + frame_step
 
 
 def sweep_scenes_with_vlm(
@@ -385,7 +457,7 @@ def sweep_scenes_with_vlm(
     batches = [coarse[i : i + 16] for i in range(0, len(coarse), 16)]
     spans: list[tuple[float, float]] = []
     for n, batch in enumerate(batches):
-        if _flagged(verify_window_with_vlm(batch, settings, advisory=advisory)):
+        if _flagged(verify_window_with_vlm(batch, settings, advisory=advisory), MIN_COARSE_CONFIDENCE):
             # Pad by one fine window each side: the scene may start/end just outside the sampled frames
             s, e = batch[0][0] - FINE_WINDOW_SEC, batch[-1][0] + COARSE_STEP_SEC + FINE_WINDOW_SEC
             if spans and s <= spans[-1][1]:
@@ -407,11 +479,15 @@ def sweep_scenes_with_vlm(
             cat, conf, desc = verdict
             start, end = window[0][0], window[-1][0] + frame_step
             prev = hits[-1] if hits else None
-            if prev and prev.category == cat and start - prev.end_sec <= FINE_WINDOW_SEC + 1e-6:
+            if prev and _same_scene(prev.category, cat) and start - prev.end_sec <= FINE_WINDOW_SEC + 1e-6:
                 prev.end_sec = end
                 prev.confidence = max(prev.confidence, conf)
+                if INTIMATE_SEVERITY.get(cat, 0) > INTIMATE_SEVERITY.get(prev.category, 0):
+                    prev.category, prev.description = cat, desc
             else:
                 hits.append(SceneHit(start, end, cat, conf, desc, window[len(window) // 2][1]))
+    for hit in hits:
+        _trim_scene_edges(hit, frames, frame_step, settings, advisory)
     return hits
 
 
@@ -449,16 +525,13 @@ def detect_visual_scenes(
     settings: Settings,
     media_id_safe: str,
     advisory: AdvisorySummary | None = None,
-    force_scan: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> tuple[list[VisualInterval], bool, str, str]:
     """Run Stage 1B visual detection.
 
+    Always scans: IMDb's crowd-voted "None" (or a mis-scraped one) is not proof a film is clean.
     Returns (intervals, scan_skipped, skip_reason, detector_version).
     """
-    if advisory and advisory.skip_visual_scan_recommended and not force_scan:
-        return [], True, "IMDb Parents Guide reports Sex & Nudity: None", "skipped-by-advisory"
-
     frames_dir = work_dir / "frames_coarse"
     if progress_cb:
         progress_cb(0.05, "Extracting keyframes for visual scan")
@@ -525,7 +598,10 @@ def detect_visual_scenes(
         # ~16 s of surrounding context so one ambiguous frame isn't judged in isolation
         win_frames = [(ts, fp) for ts, fp in frame_lookup if raw_start - 8.0 <= ts <= raw_end + 8.0]
         verdict = verify_window_with_vlm(
-            win_frames or [(d.timestamp_sec, d.frame_path) for d in cl], settings, advisory=advisory
+            win_frames or [(d.timestamp_sec, d.frame_path) for d in cl],
+            settings,
+            advisory=advisory,
+            must_include={d.timestamp_sec for d in cl},
         )
 
         if verdict:
