@@ -12,7 +12,7 @@ CleanFlix is a self-hosted VidAngel-style content filter for Plex Movies and TV 
    - **TV Shows**: Plex does not support Editions on episodes. Originals stay untouched in `CLEANFLIX_TV_SOURCE_ROOT` (owned by Sonarr). Clean episodes go to `CLEANFLIX_TV_CLEAN_ROOT/<Show>/Season XX/<Episode>.mkv`, served by a dedicated `Clean TV` Plex library.
 3. **Resource Placement**:
    - Multimodal VLM verification and profanity context disambiguation call an OpenAI-compatible endpoint (`CLEANFLIX_VLM_BASE_URL`, up to 4 images/request).
-   - Local GPU detection (`faster-whisper`, `NudeNet`, windowed vocal separation) stays under ~2.5 GB VRAM and respects `gpu_guard.py` (VRAM headroom + schedule).
+   - Local GPU detection (Cohere Transcribe 2.0 Nano speech-to-text with a `faster-whisper` fallback, `NudeNet`, windowed vocal separation) stays under ~2.5 GB VRAM and respects `gpu_guard.py` (VRAM headroom + schedule). Model choice is measured in `bench/stt/`.
    - All scratch I/O runs on local disk before a single sequential write to the media server (avoids parity-array read-modify-write thrash).
    - SQLite stays on local disk, never on NFS.
 4. **No deployment specifics in this repo**: hostnames, IPs, domains, and credentials come from `CLEANFLIX_*` environment variables, never from code defaults.

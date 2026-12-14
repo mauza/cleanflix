@@ -1,6 +1,6 @@
 [project]
 name = "cleanflix"
-version = "0.3.10"
+version = "0.4.0"
 description = "Self-hosted VidAngel-style content filter for Plex Movies and TV Shows"
 requires-python = ">=3.12"
 dependencies = [
@@ -21,10 +21,23 @@ ml = [
   "nvidia-cudnn-cu12>=9.1",
   "nudenet>=3.4.2",
   "smartcut>=1.2.0",
+  "torch==2.11.*",
+  "torchaudio==2.11.*",
+  "transformers==5.27.*",
 ]
 audio-sep = [
   "audio-separator>=0.24.0",
 ]
+
+# CUDA 12.8 torch: same cuBLAS/cuDNN generation as CTranslate2 (faster-whisper)
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [project.scripts]
 cleanflix = "cleanflix.cli:main"

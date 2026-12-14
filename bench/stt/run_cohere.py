@@ -9,8 +9,10 @@ import soundfile
 import torch
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-MODEL = "CohereLabs/cohere-transcribe-2.0"
-REVISION = "9a3e4a35285e4d7a390bd632bc6a90c871fc7531"
+MODELS = {
+    "2b": ("CohereLabs/cohere-transcribe-2.0", "9a3e4a35285e4d7a390bd632bc6a90c871fc7531"),
+    "nano": ("CohereLabs/cohere-transcribe-2.0-nano", "6ae4cfe3a74eb329fc34d991e52fc027d0210ff7"),
+}
 SAMPLE_RATE = 16000
 LANGUAGE = "en"
 
@@ -22,7 +24,9 @@ def main():
     parser.add_argument("--chunks", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--model", choices=tuple(MODELS), default="2b")
     args = parser.parse_args()
+    MODEL, REVISION = MODELS[args.model]
 
     chunks = json.loads(args.chunks.read_text(encoding="utf-8"))
     use_cuda = args.device == "cuda"

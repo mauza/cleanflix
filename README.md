@@ -6,7 +6,7 @@ Self-hosted VidAngel-style content filter for Plex **Movies** and **TV Shows**.
 
 1. **Triage (Stage 0)**: Reads Plex library items (Movies & TV Shows), checks local manifests and MovieContentFilter (MCF) imports, and fetches IMDb Parents Guide advisories so titles with no sex/nudity skip visual GPU scanning.
 2. **Detection (Stage 1)**:
-   - **Audio (`detect/audio.py`)**: Word-level speech transcription (`faster-whisper` / WhisperX) cross-checked with subtitles and disambiguated via a local LLM into configurable profanity tiers.
+   - **Audio (`detect/audio.py`)**: Word-level speech transcription (Cohere Transcribe 2.0 Nano, `faster-whisper` fallback) cross-checked with subtitles and disambiguated via a local LLM into configurable profanity tiers.
    - **Visual (`detect/visual.py`)**: NVDEC frame sampling + `PySceneDetect` shot boundaries + `NudeNet` + local multimodal VLM verification to classify explicit/partial nudity, explicit/implied sex scenes, and kissing while rejecting false positives.
 3. **Review & Profiles (Stage 2)**: FastAPI + React web UI to configure VidAngel-style filter profiles, inspect blurred scene thumbnails and 3-second profanity clips, override false positives, and trigger fast re-renders.
 4. **Render & Publish (Stage 3)**:

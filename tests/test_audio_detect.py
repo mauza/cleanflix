@@ -94,7 +94,7 @@ def test_repeated_swears_whisper_heard_once_each_get_a_mute_with_real_timing(
             TimedWord("Fuck!", 11.5, 11.8),
         ], "f"
 
-    monkeypatch.setattr(audio, "transcribe_words_whisper", fake_whisper)
+    monkeypatch.setattr(audio, "transcribe_words", fake_whisper)
     hits, _ = audio.detect_audio_profanity(
         tmp_path / "x.mkv", _probe(), tmp_path, Settings(vlm_enabled=False), "m", generate_clips=False
     )
@@ -111,7 +111,7 @@ def test_inflection_mismatch_between_subtitle_and_whisper_is_one_hit(monkeypatch
     monkeypatch.setattr(audio, "extract_speech_wav", lambda *a, **k: None)
     monkeypatch.setattr(
         audio,
-        "transcribe_words_whisper",
+        "transcribe_words",
         lambda *a, **k: (
             [TimedWord("You", 5.0, 5.2), TimedWord("fucking", 5.3, 5.7), TimedWord("idiot", 5.8, 6.2)],
             "f",
@@ -128,7 +128,7 @@ def _run(monkeypatch, tmp_path, cues, full_words, redecode_words):
     monkeypatch.setattr(audio, "extract_speech_wav", lambda *a, **k: None)
     monkeypatch.setattr(
         audio,
-        "transcribe_words_whisper",
+        "transcribe_words",
         lambda wav, settings, progress_cb=None, clip_windows=None: (
             redecode_words if clip_windows else full_words,
             "f",
@@ -269,3 +269,35 @@ def test_romanized_japanese_verb_endings_are_not_the_s_word() -> None:
     assert _terms("wakarimashita itasimashite hajimemashite") == []
     assert [c for _, c in _terms("shite bullshitter")] == [ProfanityCategory.S_WORD] * 2
     assert m.scrub_text("Wakarimashita, shite.", {ProfanityCategory.S_WORD}) == "Wakarimashita, s****."
+
+
+def test_cohere_transcribes_by_default_and_whisper_takes_over_when_it_cannot(
+    monkeypatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    def fake_cohere(wav, settings, progress_cb=None, clip_windows=None):
+        calls.append("cohere")
+        if settings.stt_model == "cohere-nano":
+            return [TimedWord("Shit", 1.0, 1.2)], "cohere"
+        raise RuntimeError("not enough free VRAM")
+
+    def fake_whisper(wav, settings, progress_cb=None, clip_windows=None):
+        calls.append("whisper")
+        return [TimedWord("Shit", 1.0, 1.3)], "whisper"
+
+    monkeypatch.setattr(audio, "transcribe_words_cohere", fake_cohere)
+    monkeypatch.setattr(audio, "transcribe_words_whisper", fake_whisper)
+    assert audio.transcribe_words(tmp_path / "x.wav", Settings())[1] == "cohere"
+    assert audio.transcribe_words(tmp_path / "x.wav", Settings(stt_model="cohere"))[1] == "whisper"
+    assert audio.transcribe_words(tmp_path / "x.wav", Settings(stt_model="whisper"))[1] == "whisper"
+    assert calls == ["cohere", "cohere", "whisper", "whisper"]
+
+
+def test_cohere_windows_never_exceed_its_30_s_input() -> None:
+    assert audio._split_windows([(0.0, 70.0), (100.0, 110.0)]) == [
+        (0.0, 30.0),
+        (30.0, 60.0),
+        (60.0, 70.0),
+        (100.0, 110.0),
+    ]

@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     vlm_enabled: bool = True
 
     # Detection settings
+    # Speech-to-text: "cohere-nano" (default), "cohere" (2B, ~5.2 GB VRAM) or "whisper"; Cohere falls back to Whisper
+    stt_model: str = "cohere-nano"
     whisper_model: str = "large-v3-turbo"
     whisper_device: str = "auto"  # "auto", "cuda", "cpu"
     whisper_compute_type: str = "int8"

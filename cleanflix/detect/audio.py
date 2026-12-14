@@ -1,4 +1,5 @@
-"""Stage 1A: Word-level profanity detection via faster-whisper, subtitle cross-check, and LLM disambiguation."""
+"""Stage 1A: Word-level profanity detection via Cohere Transcribe (Whisper fallback), subtitle cross-check, and LLM
+disambiguation."""
 
 from __future__ import annotations
 
@@ -241,6 +242,120 @@ def transcribe_words_whisper(
             log.warning("faster-whisper on %s failed (%s); trying fallback", device, exc)
 
     raise RuntimeError(f"faster-whisper failed on all devices: {last_err}")
+
+
+# Cohere Transcribe 2.0 (bench/stt/RESULTS-2026-12-14.md): (HF repo, pinned revision, VRAM incl. CUDA context)
+COHERE_MODELS = {
+    "cohere-nano": (
+        "CohereLabs/cohere-transcribe-2.0-nano",
+        "6ae4cfe3a74eb329fc34d991e52fc027d0210ff7",
+        2000,
+    ),
+    "cohere": ("CohereLabs/cohere-transcribe-2.0", "9a3e4a35285e4d7a390bd632bc6a90c871fc7531", 5300),
+}
+COHERE_MAX_SEC = 30.0
+
+
+def transcribe_words(
+    wav_path: Path,
+    settings: Settings,
+    progress_cb: Callable[[float, str], None] | None = None,
+    clip_windows: list[tuple[float, float]] | None = None,
+) -> tuple[list[TimedWord], str]:
+    """Transcribe with the configured model; Whisper takes over whenever Cohere cannot run."""
+    if settings.stt_model in COHERE_MODELS:
+        try:
+            return transcribe_words_cohere(wav_path, settings, progress_cb, clip_windows)
+        except Exception as exc:
+            log.warning("Cohere transcription unavailable (%s); using Whisper", exc)
+    return transcribe_words_whisper(wav_path, settings, progress_cb, clip_windows)
+
+
+def _split_windows(
+    windows: list[tuple[float, float]], max_sec: float = COHERE_MAX_SEC
+) -> list[tuple[float, float]]:
+    out = []
+    for s, e in windows:
+        while e - s > max_sec:
+            out.append((s, s + max_sec))
+            s += max_sec
+        out.append((s, e))
+    return out
+
+
+def _speech_chunks(audio, sr: int) -> list[tuple[float, float]]:
+    """VAD speech packed into chunks of at most 30 s that break at pauses (Whisper's VAD and silence setting)."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    chunks: list[tuple[float, float]] = []
+    for seg in get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=400)):
+        for s, e in _split_windows([(seg["start"] / sr, seg["end"] / sr)]):
+            if chunks and e - chunks[-1][0] <= COHERE_MAX_SEC:
+                chunks[-1] = (chunks[-1][0], e)
+            else:
+                chunks.append((s, e))
+    return chunks
+
+
+def transcribe_words_cohere(
+    wav_path: Path,
+    settings: Settings,
+    progress_cb: Callable[[float, str], None] | None = None,
+    clip_windows: list[tuple[float, float]] | None = None,
+) -> tuple[list[TimedWord], str]:
+    """Cohere Transcribe 2.0 on VAD chunks (or the given windows), with its native word timestamps. CUDA only."""
+    repo, revision, vram_mib = COHERE_MODELS[settings.stt_model]
+    if select_inference_device(settings, required_mib=vram_mib) != "cuda":
+        raise RuntimeError(f"needs {vram_mib} MiB free VRAM")
+    import torch
+    from faster_whisper.audio import decode_audio
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    sr = 16000
+    audio = decode_audio(str(wav_path), sampling_rate=sr)
+    windows = _split_windows(clip_windows) if clip_windows else _speech_chunks(audio, sr)
+    if progress_cb:
+        progress_cb(0.05, f"Loading {settings.stt_model}")
+    processor = AutoProcessor.from_pretrained(repo, revision=revision)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(repo, revision=revision, dtype="auto").to("cuda")
+    words: list[TimedWord] = []
+    failed = 0
+    try:
+        with torch.inference_mode():
+            for i, (start, end) in enumerate(windows):
+                try:
+                    inputs = processor.apply_transcription_request(
+                        audio[round(start * sr) : round(end * sr)], language="en", transcript_mode="verbatim"
+                    ).to(model.device, dtype=model.dtype)
+                    out = model.generate(**inputs, return_alignment_logits=True)
+                    text = processor.decode(
+                        out.sequences, skip_special_tokens=True, clean_up_tokenization_spaces=False
+                    )
+                    aligned = processor.align_word_timestamps(
+                        text,
+                        out.alignment_logits,
+                        inputs["attention_mask"],
+                        language="en",
+                        audio_chunk_index=inputs["audio_chunk_index"],
+                    )[0]
+                    for w in aligned["chunks"]:
+                        if w["text"].strip():
+                            ws, we = w["timestamp"]
+                            words.append(TimedWord(w["text"].strip(), start + ws, start + we))
+                except torch.OutOfMemoryError:
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    log.warning("Cohere chunk %.1f-%.1f s failed: %s", start, end, exc)
+                if progress_cb:
+                    frac = min(0.95, (i + 1) / len(windows))
+                    progress_cb(frac, f"Transcribing audio ({int(frac * 100)}%)")
+    finally:
+        del model
+        torch.cuda.empty_cache()
+    if windows and failed == len(windows):
+        raise RuntimeError("every chunk failed")
+    return words, f"{repo}@{revision[:8]}"
 
 
 def hits_from_srt_cues(cues: list[SrtCue], matcher: ProfanityMatcher) -> list[AudioHit]:
@@ -508,7 +623,7 @@ def detect_audio_profanity(
 
     if use_whisper:
         try:
-            words, version_tag = transcribe_words_whisper(wav_path, settings, progress_cb=progress_cb)
+            words, version_tag = transcribe_words(wav_path, settings, progress_cb=progress_cb)
             whisper_hits = hits_from_words(words, matcher)
             whisper_ran = True
         except ImportError:
@@ -523,7 +638,7 @@ def detect_audio_profanity(
         # Whisper's full pass missed these: re-decode just those spans without VAD to get real word times
         try:
             windows = _merge_windows([(max(0.0, h.start_sec - 2.0), h.end_sec + 2.0) for h in srt_only])
-            words, _ = transcribe_words_whisper(wav_path, settings, clip_windows=windows)
+            words, _ = transcribe_words(wav_path, settings, clip_windows=windows)
             # Words the full pass already muted are not candidates for the missed ones
             redecoded = [
                 rh

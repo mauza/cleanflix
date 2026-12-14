@@ -14,6 +14,7 @@ cmd_for() {  # arm -> python + script + extra args
     whisper_prod) echo "$CF $B/run_whisper.py --production" ;;
     whisper_chunks) echo "$CF $B/run_whisper.py" ;;
     whisper_v3) echo "$CF $B/run_whisper.py --model large-v3 --compute-type float16" ;;
+    cohere_nano) echo "$C/envs/cohere/.venv/bin/python $B/run_cohere.py --model nano" ;;
     granite_b4) echo "$C/envs/granite/.venv/bin/python $B/run_granite.py --beams 4" ;;
     parakeet_unified) echo "$C/envs/parakeet/.venv/bin/python $B/run_parakeet.py --model unified" ;;
     *) echo "$C/envs/$1/.venv/bin/python $B/run_$1.py" ;;
