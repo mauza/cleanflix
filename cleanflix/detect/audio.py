@@ -368,7 +368,8 @@ def _same_word(a: AudioHit, b: AudioHit) -> bool:
     if a.category != b.category:
         return False
     x, y = a.matched_term, b.matched_term
-    nx, ny = re.sub(r"[\s']+", "", x), re.sub(r"[\s']+", "", y)
+    # British subtitles and transcripts spell "ass" as "arse"
+    nx, ny = (re.sub(r"[\s']+", "", t).replace("arse", "ass") for t in (x, y))
     stem = os.path.commonprefix([nx, ny])
     return nx == ny or (len(stem) >= 3 and {nx[len(stem) :], ny[len(stem) :]} <= _INFLECTIONS)
 

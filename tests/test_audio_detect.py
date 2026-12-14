@@ -242,3 +242,23 @@ def test_drawn_out_phrase_with_pauses_is_still_one_hit(monkeypatch, tmp_path: Pa
     ]
     hits = _run(monkeypatch, tmp_path, [], words, [])
     assert [(h.matched_term, h.start_sec, h.end_sec) for h in hits] == [("oh my god", 1615.56, 1618.08)]
+
+
+def test_british_spellings_are_caught_and_pair_with_american_subtitles(monkeypatch, tmp_path: Path) -> None:
+    sexual, mild = ProfanityCategory.SEXUAL_LANGUAGE, ProfanityCategory.MILD
+    assert _terms("arse arsehole wankers bellend dildos") == [
+        ("arse", mild),
+        ("arsehole", mild),
+        ("wankers", sexual),
+        ("bellend", sexual),
+        ("dildos", sexual),
+    ]
+    assert _terms("you bell end") == [("bell end", sexual)]
+    hits = _run(
+        monkeypatch,
+        tmp_path,
+        [SrtCue(5.0, 7.0, "You fucking asshole")],
+        [TimedWord("arsehole", 5.6, 6.1)],
+        [],
+    )
+    assert [(h.start_sec, h.source) for h in hits if h.category == mild] == [(5.6, "both")]
