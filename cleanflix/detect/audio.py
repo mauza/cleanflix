@@ -254,6 +254,8 @@ COHERE_MODELS = {
     "cohere": ("CohereLabs/cohere-transcribe-2.0", "9a3e4a35285e4d7a390bd632bc6a90c871fc7531", 5300),
 }
 COHERE_MAX_SEC = 30.0
+# A letter outside ASCII (typographic quotes and dashes aside) means the chunk was not decoded as English
+_NON_ENGLISH_RE = re.compile(r"[^\x00-\x7f‘’“”…—–]")
 
 
 def transcribe_words(
@@ -262,12 +264,27 @@ def transcribe_words(
     progress_cb: Callable[[float, str], None] | None = None,
     clip_windows: list[tuple[float, float]] | None = None,
 ) -> tuple[list[TimedWord], str]:
-    """Transcribe with the configured model; Whisper takes over whenever Cohere cannot run."""
+    """Transcribe with the configured model; Whisper takes over whenever Cohere cannot run.
+
+    Whisper also re-decodes the chunks Cohere failed on or answered in another language: it
+    turns accented English into foreign-looking text ("Jesus luźvot dwa…") that holds hallucinated swears.
+    """
     if settings.stt_model in COHERE_MODELS:
         try:
-            return transcribe_words_cohere(wav_path, settings, progress_cb, clip_windows)
+            words, version, redo = transcribe_words_cohere(wav_path, settings, progress_cb, clip_windows)
         except Exception as exc:
             log.warning("Cohere transcription unavailable (%s); using Whisper", exc)
+        else:
+            if not redo:
+                return words, version
+            log.info("Whisper re-decodes %d chunk(s) Cohere could not transcribe as English", len(redo))
+            try:
+                extra, _ = transcribe_words_whisper(wav_path, settings, None, redo)
+            except Exception as exc:
+                log.warning("Whisper re-decode failed (%s); keeping Cohere's words", exc)
+                return words, version
+            kept = [w for w in words if not any(s <= w.start_sec < e for s, e in redo)]
+            return sorted(kept + extra, key=lambda w: w.start_sec), version
     return transcribe_words_whisper(wav_path, settings, progress_cb, clip_windows)
 
 
@@ -302,8 +319,11 @@ def transcribe_words_cohere(
     settings: Settings,
     progress_cb: Callable[[float, str], None] | None = None,
     clip_windows: list[tuple[float, float]] | None = None,
-) -> tuple[list[TimedWord], str]:
-    """Cohere Transcribe 2.0 on VAD chunks (or the given windows), with its native word timestamps. CUDA only."""
+) -> tuple[list[TimedWord], str, list[tuple[float, float]]]:
+    """Cohere Transcribe 2.0 on VAD chunks (or the given windows), with its native word timestamps. CUDA only.
+
+    Also returns the windows to re-decode: chunks that failed or came back with non-English letters.
+    """
     repo, revision, vram_mib = COHERE_MODELS[settings.stt_model]
     if select_inference_device(settings, required_mib=vram_mib) != "cuda":
         raise RuntimeError(f"needs {vram_mib} MiB free VRAM")
@@ -320,6 +340,7 @@ def transcribe_words_cohere(
     model = AutoModelForSpeechSeq2Seq.from_pretrained(repo, revision=revision, dtype="auto").to("cuda")
     words: list[TimedWord] = []
     failed = 0
+    redo: list[tuple[float, float]] = []
     try:
         with torch.inference_mode():
             for i, (start, end) in enumerate(windows):
@@ -338,6 +359,9 @@ def transcribe_words_cohere(
                         language="en",
                         audio_chunk_index=inputs["audio_chunk_index"],
                     )[0]
+                    if any(_NON_ENGLISH_RE.search(t) for t in text):
+                        redo.append((start, end))
+                        continue
                     for w in aligned["chunks"]:
                         if w["text"].strip():
                             ws, we = w["timestamp"]
@@ -346,6 +370,7 @@ def transcribe_words_cohere(
                     raise
                 except Exception as exc:
                     failed += 1
+                    redo.append((start, end))
                     log.warning("Cohere chunk %.1f-%.1f s failed: %s", start, end, exc)
                 if progress_cb:
                     frac = min(0.95, (i + 1) / len(windows))
@@ -355,7 +380,7 @@ def transcribe_words_cohere(
         torch.cuda.empty_cache()
     if windows and failed == len(windows):
         raise RuntimeError("every chunk failed")
-    return words, f"{repo}@{revision[:8]}"
+    return words, f"{repo}@{revision[:8]}", redo
 
 
 def hits_from_srt_cues(cues: list[SrtCue], matcher: ProfanityMatcher) -> list[AudioHit]:

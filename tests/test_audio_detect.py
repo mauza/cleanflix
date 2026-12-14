@@ -279,7 +279,7 @@ def test_cohere_transcribes_by_default_and_whisper_takes_over_when_it_cannot(
     def fake_cohere(wav, settings, progress_cb=None, clip_windows=None):
         calls.append("cohere")
         if settings.stt_model == "cohere-nano":
-            return [TimedWord("Shit", 1.0, 1.2)], "cohere"
+            return [TimedWord("Shit", 1.0, 1.2)], "cohere", []
         raise RuntimeError("not enough free VRAM")
 
     def fake_whisper(wav, settings, progress_cb=None, clip_windows=None):
@@ -292,6 +292,28 @@ def test_cohere_transcribes_by_default_and_whisper_takes_over_when_it_cannot(
     assert audio.transcribe_words(tmp_path / "x.wav", Settings(stt_model="cohere"))[1] == "whisper"
     assert audio.transcribe_words(tmp_path / "x.wav", Settings(stt_model="whisper"))[1] == "whisper"
     assert calls == ["cohere", "cohere", "whisper", "whisper"]
+
+
+def test_whisper_redecodes_chunks_cohere_did_not_transcribe_as_english(monkeypatch, tmp_path: Path) -> None:
+    # Bullet Train 5866-5892 s: an accented English monologue came back as "Jesus luźvot dwa jonimanie"
+    def fake_cohere(wav, settings, progress_cb=None, clip_windows=None):
+        return [TimedWord("Shit.", 1.0, 1.2), TimedWord("Jesus", 20.0, 20.4)], "cohere", [(10.0, 40.0)]
+
+    def fake_whisper(wav, settings, progress_cb=None, clip_windows=None):
+        assert clip_windows == [(10.0, 40.0)]
+        return [TimedWord("I", 12.0, 12.1), TimedWord("built", 12.1, 12.4)], "whisper"
+
+    monkeypatch.setattr(audio, "transcribe_words_cohere", fake_cohere)
+    monkeypatch.setattr(audio, "transcribe_words_whisper", fake_whisper)
+    words, version = audio.transcribe_words(tmp_path / "x.wav", Settings())
+    assert [w.word for w in words] == ["Shit.", "I", "built"]
+    assert version == "cohere"
+
+
+def test_non_english_letters_mark_a_chunk_for_redecode() -> None:
+    assert audio._NON_ENGLISH_RE.search("Jesus luźvot dwa jonimanie")
+    assert audio._NON_ENGLISH_RE.search("昨夜、この動物園より")
+    assert not audio._NON_ENGLISH_RE.search("It’s “fine” — honestly… Fuck.")
 
 
 def test_cohere_windows_never_exceed_its_30_s_input() -> None:
