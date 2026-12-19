@@ -76,10 +76,10 @@ class Settings(BaseSettings):
     sonarr_url: str = ""
     sonarr_api_key: str = ""
 
-    # OpenAI-compatible multimodal VLM/LLM endpoint (e.g. vLLM serving a Qwen VL model)
+    # OpenAI-compatible multimodal VLM/LLM endpoint (any server or gateway route that takes images)
     vlm_base_url: str = "http://localhost:8000/v1"
     vlm_api_key: str = "not-needed"
-    vlm_model: str = "qwen3.8-27b"
+    vlm_model: str = "qwen4-35b-a3b"
     vlm_max_images_per_request: int = 4
     vlm_enabled: bool = True
 

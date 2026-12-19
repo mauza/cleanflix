@@ -43,7 +43,7 @@ Settings come from `CLEANFLIX_*` environment variables or a `.env` file. See `cl
 | `CLEANFLIX_MOVIES_SOURCE_ROOT` / `CLEANFLIX_MOVIES_CLEAN_ROOT` | `/media/Movies` / `/media/Movies-Clean` | Original and clean movie folders |
 | `CLEANFLIX_TV_SOURCE_ROOT` / `CLEANFLIX_TV_CLEAN_ROOT` | `/media/TV` / `/media/TV-Clean` | Original and clean TV folders |
 | `CLEANFLIX_PLEX_MEDIA_ROOT` / `CLEANFLIX_HOST_MEDIA_ROOT` | `/data` / `/media` | Path translation when Plex sees media under a different root |
-| `CLEANFLIX_VLM_BASE_URL` / `CLEANFLIX_VLM_MODEL` | `http://localhost:8000/v1` / `qwen3.8-27b` | OpenAI-compatible multimodal endpoint (`CLEANFLIX_VLM_ENABLED=false` to skip) |
+| `CLEANFLIX_VLM_BASE_URL` / `CLEANFLIX_VLM_MODEL` | `http://localhost:8000/v1` / `qwen4-35b-a3b` | OpenAI-compatible multimodal endpoint (`CLEANFLIX_VLM_ENABLED=false` to skip) |
 | `CLEANFLIX_WEBHOOK_TOKEN` | – | Shared secret for `/api/webhooks/radarr` and `/api/webhooks/sonarr` |
 
 ## License
