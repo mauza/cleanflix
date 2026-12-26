@@ -427,3 +427,160 @@ def test_try_smartcut_runs_in_isolated_subprocess(tmp_path, monkeypatch, capfd) 
     assert "Thread pool created using 4 threads" in combined, combined
     assert "frame threads / pool features       : 2" in combined, combined
     assert "Lookahead / bframes / badapt        : 20" in combined, combined
+
+
+def test_no_deployment_specifics_in_defaults_or_source(monkeypatch) -> None:
+    """Hostnames, IPs, domains, and credentials must come from CLEANFLIX_* env vars, never code defaults."""
+    import re
+    from pathlib import Path
+    from urllib.parse import urlparse
+
+    for key in list(__import__("os").environ):
+        if key.startswith("CLEANFLIX_"):
+            monkeypatch.delenv(key, raising=False)
+
+    assert Settings.model_config.get("env_prefix") == "CLEANFLIX_", (
+        "Settings must read configuration from CLEANFLIX_* environment variables"
+    )
+    defaults = Settings(_env_file=None)
+
+    for field_name in ("app_origin", "plex_url", "vlm_base_url", "radarr_url", "sonarr_url"):
+        val = getattr(defaults, field_name)
+        if not val:
+            continue
+        host = urlparse(val).hostname or ""
+        assert host in {"localhost", "127.0.0.1"}, (
+            f"Settings.{field_name} defaults to {val!r} (host {host!r}); "
+            "deployment hostnames/IPs/domains must come from CLEANFLIX_* env vars, never code defaults"
+        )
+
+    for secret_field in (
+        "ssh_host",
+        "ssh_key_path",
+        "ssh_known_hosts_path",
+        "plex_token",
+        "plex_owner_id",
+        "webhook_token",
+        "radarr_api_key",
+        "sonarr_api_key",
+    ):
+        assert getattr(defaults, secret_field) == "", (
+            f"Settings.{secret_field} must default to empty string; credentials and hosts belong in CLEANFLIX_* env vars"
+        )
+    assert defaults.vlm_api_key in {"", "not-needed"}
+
+    repo_root = Path(__file__).resolve().parent.parent
+    forbidden_re = re.compile(
+        r"(?:"
+        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+        r"|[a-z0-9-]+\.(?:mau\.guru|mauza\.net|ts\.net)\b"
+        r"|https?://(?:unraid|litellm)(?:[:/]|$)"
+        r")",
+        re.IGNORECASE,
+    )
+    scan_paths: list[Path] = []
+    for sub in ("cleanflix", "frontend/src"):
+        base = repo_root / sub
+        if base.is_dir():
+            scan_paths.extend(
+                p
+                for p in base.rglob("*")
+                if p.is_file() and p.suffix in {".py", ".ts", ".tsx", ".js", ".jsx"}
+            )
+    for top in ("Dockerfile", "docker-entrypoint.sh"):
+        p = repo_root / top
+        if p.is_file():
+            scan_paths.append(p)
+
+    offenders: list[str] = []
+    for path in sorted(scan_paths):
+        rel = path.relative_to(repo_root)
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for m in forbidden_re.finditer(text):
+            offenders.append(f"{rel}: {m.group(0)!r}")
+    assert not offenders, (
+        "Deployment-specific IPs/hostnames/domains found in repo source "
+        "(use CLEANFLIX_* env vars instead):\n  " + "\n  ".join(offenders)
+    )
+
+
+def test_source_roots_never_written_to_and_tv_never_uses_editions(tmp_path) -> None:
+    """Source roots (Radarr/Sonarr) must stay read-only; Movies use Plex Editions, TV episodes never do."""
+    import ast
+    from pathlib import Path
+
+    from cleanflix.media_io import publish_clean_file, stage_source_file
+
+    movies_src = tmp_path / "Movies"
+    movies_clean = tmp_path / "Movies-Clean"
+    tv_src = tmp_path / "TV"
+    tv_clean = tmp_path / "TV-Clean"
+    work_dir = tmp_path / "work"
+    (movies_src / "Demo (2024)").mkdir(parents=True)
+    (tv_src / "My Show (2023)" / "Season 01").mkdir(parents=True)
+    src_movie = movies_src / "Demo (2024)" / "Demo (2024).mkv"
+    src_ep = tv_src / "My Show (2023)" / "Season 01" / "My Show - S01E02 - Pilot.mkv"
+    src_movie.write_bytes(b"original-movie-bytes")
+    src_ep.write_bytes(b"original-episode-bytes")
+
+    settings = Settings(
+        _env_file=None,
+        media_transport="local",
+        movies_source_root=str(movies_src),
+        movies_clean_root=str(movies_clean),
+        tv_source_root=str(tv_src),
+        tv_clean_root=str(tv_clean),
+        work_dir=work_dir,
+        data_dir=tmp_path / "data",
+    )
+
+    # 1. Output path shape & separation from source roots (including traversal-like titles).
+    movie_item = media_item_from_path(src_movie)
+    movie_out = Path(compute_clean_output_path(movie_item, settings))
+    assert movie_out.is_relative_to(movies_clean), f"Movie output {movie_out} must be under movies_clean_root"
+    assert not movie_out.is_relative_to(movies_src), (
+        f"Movie output {movie_out} must never land in movies_source_root"
+    )
+    assert "{edition-Clean}" in movie_out.parent.name and "{edition-Clean}.mkv" in movie_out.name
+
+    tricky_movie = MediaItem(
+        media_id="m:x", kind=MediaKind.MOVIE, title="../../Movies/Evil", year=2024, source_path=str(src_movie)
+    )
+    tricky_out = Path(compute_clean_output_path(tricky_movie, settings)).resolve()
+    assert tricky_out.is_relative_to(movies_clean.resolve())
+    assert not tricky_out.is_relative_to(movies_src.resolve())
+
+    ep_item = media_item_from_path(src_ep)
+    ep_out = Path(compute_clean_output_path(ep_item, settings, edition_name="Clean"))
+    assert ep_out.is_relative_to(tv_clean), f"TV output {ep_out} must be under tv_clean_root"
+    assert not ep_out.is_relative_to(tv_src), f"TV output {ep_out} must never land in tv_source_root"
+    assert "{edition-" not in str(ep_out), (
+        f"TV episode output {ep_out} must not use Plex Editions (Plex does not support Editions on episodes)"
+    )
+    assert ep_out.parent.name == "Season 01" and ep_out.suffix == ".mkv"
+
+    # 2. Staging + publishing leaves source roots completely untouched.
+    staged = stage_source_file(str(src_movie), work_dir, settings)
+    assert staged == src_movie
+    local_clean = tmp_path / "clean.mkv"
+    local_clean.write_bytes(b"clean-movie-bytes")
+    publish_clean_file(local_clean, str(movie_out), settings)
+    assert src_movie.read_bytes() == b"original-movie-bytes"
+    assert sorted(p.relative_to(movies_src) for p in movies_src.rglob("*")) == [
+        Path("Demo (2024)"),
+        Path("Demo (2024)/Demo (2024).mkv"),
+    ]
+    assert movie_out.read_bytes() == b"clean-movie-bytes"
+
+    # 3. Static check: movies_source_root / tv_source_root are never referenced in render/publish code.
+    repo_root = Path(__file__).resolve().parent.parent
+    for py_path in sorted((repo_root / "cleanflix").rglob("*.py")):
+        rel = py_path.relative_to(repo_root).as_posix()
+        if rel in {"cleanflix/config.py", "cleanflix/plex_client.py"}:
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in {"movies_source_root", "tv_source_root"}:
+                raise AssertionError(
+                    f"{rel}:{node.lineno} accesses {node.attr}; source roots belong to Radarr/Sonarr and must never be written to"
+                )
