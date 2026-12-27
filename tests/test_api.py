@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 
 from cleanflix import api as api_module
@@ -384,3 +385,16 @@ def test_pages_of_the_web_app_load_from_their_own_address(tmp_path: Path, monkey
         assert "CleanFlix" in client.get(path).text
     assert client.get("/api/nope").status_code == 404
     assert client.get("/assets/old-build.js").status_code == 404
+
+
+def test_library_says_when_plex_is_away(tmp_path: Path, monkeypatch) -> None:
+    client, _ = _film(tmp_path)
+
+    def refused(*args, **kwargs):
+        raise httpx.ConnectError("Connection refused")
+
+    monkeypatch.setattr(PlexClient, "configured", True)
+    monkeypatch.setattr(PlexClient, "_get_json", refused)
+    response = client.get("/api/library/movies")
+    assert response.status_code == 502
+    assert "Plex is not answering" in response.json()["detail"]

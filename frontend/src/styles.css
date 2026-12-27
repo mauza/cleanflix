@@ -40,6 +40,7 @@ h3 { font-size: 1rem; font-weight: 650; }
 a { color: var(--clean); }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
+[hidden] { display: none !important; }
 ::selection { background: var(--clean); color: var(--on-clean); }
 input { caret-color: var(--clean); }
 input::placeholder { color: var(--muted); opacity: 1; }

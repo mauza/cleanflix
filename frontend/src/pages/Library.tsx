@@ -44,6 +44,11 @@ export function Library() {
   useJobEnd((j) => j.media_kind === "movie", () => void load("movies"));
 
   const { tab, search, filter } = view;
+  useEffect(() => {
+    if (!problem) return;
+    const retry = window.setInterval(() => void load(tab), 15000);
+    return () => window.clearInterval(retry);
+  }, [problem, tab, load]);
   const words = search.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (title: string, year?: number | null) =>
     words.every((w) => `${title} ${year ?? ""}`.toLowerCase().includes(w));
@@ -56,6 +61,7 @@ export function Library() {
   const series = (shows ?? []).filter((s) => matches(s.title, s.year));
   const loading = !problem && (tab === "movies" ? !movies : !shows);
   const total = tab === "movies" ? films.length : series.length;
+  const missing = problem && !(tab === "movies" ? movies : shows);
   const ready = (movies?.items ?? []).filter((m) => m.clean_rating_key);
   const running = jobs.filter(isRunning);
   const waiting = jobs.filter(isActive).length - running.length;
@@ -140,7 +146,7 @@ export function Library() {
             </button>
           }
         >
-          {problem}
+          {problem} The page keeps trying.
         </Problem>
       )}
 
@@ -160,7 +166,7 @@ export function Library() {
         </section>
       )}
 
-      <div className="list-head">
+      <div className="list-head" hidden={Boolean(missing)}>
         <h2>
           {loading ? "Loading" : tab === "movies" ? count(total, "movie") : count(total, "show")}
         </h2>

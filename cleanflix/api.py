@@ -127,6 +127,11 @@ def create_app(
     app.state.worker = worker
     app.state.plex_auth = plex_auth
 
+    @app.exception_handler(httpx.HTTPError)
+    async def plex_unreachable(request: Request, exc: httpx.HTTPError) -> JSONResponse:
+        log.warning("Plex did not answer for %s: %s", request.url.path, exc)
+        return JSONResponse({"detail": "Plex is not answering. It may be restarting."}, status_code=502)
+
     @app.middleware("http")
     async def security_boundaries(request: Request, call_next):
         is_webhook = request.url.path.startswith("/api/webhooks/")
