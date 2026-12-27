@@ -14,7 +14,7 @@ from cleanflix.detect.pipeline import run_detection
 from cleanflix.detect.visual import vision_ready
 from cleanflix.gpu_guard import check_gpu_guard
 from cleanflix.media_io import stage_source_file
-from cleanflix.models import FilterProfile, JobRecord, JobStage, JobStatus, JobType, MediaItem, RenderPlan
+from cleanflix.models import JobRecord, JobStage, JobStatus, JobType, MediaItem, RenderPlan
 from cleanflix.render.pipeline import run_render
 
 log = logging.getLogger(__name__)
@@ -134,7 +134,7 @@ class CleanFlixWorker:
         full = job.job_type == JobType.FULL
         source_dir = self._source_dir(job.media_id)
         try:
-            profile = self.db.get_profile(job.profile_id) or FilterProfile()
+            profile = self.db.profile_or_default(job.profile_id)
             manifest = self.db.get_manifest(job.media_id)
             media = MediaItem.model_validate(payload["media"]) if payload.get("media") else None
             media = media or (manifest.media if manifest else None)

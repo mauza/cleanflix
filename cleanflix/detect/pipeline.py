@@ -95,9 +95,9 @@ def run_detection(
                     audio.result()  # Stop looking once listening has failed
                 _progress("visual", frac, msg)
 
-            visual_intervals, visual_ver, visual_warnings = [], "skipped", []
+            visual_intervals, visual_ver = [], "skipped"
             if not skip_visual:
-                visual_intervals, visual_ver, visual_warnings = detect_visual_scenes(
+                visual_intervals, visual_ver = detect_visual_scenes(
                     video_path=local_video,
                     probe=probe,
                     frames=frames,
@@ -106,7 +106,7 @@ def run_detection(
                     advisory=advisory,
                     progress_cb=_visual_progress,
                 )
-            audio_hits, audio_ver, audio_warnings = audio.result()
+            audio_hits, audio_ver, warnings = audio.result()
 
         now = datetime.now(UTC)
         if progress_cb:
@@ -120,7 +120,7 @@ def run_detection(
             visual_intervals=visual_intervals,
             visual_scan_skipped=skip_visual,
             visual_scan_skip_reason="Skipped by request" if skip_visual else "",
-            warnings=audio_warnings + visual_warnings,
+            warnings=warnings,
             detector_versions={"audio": audio_ver, "visual": visual_ver},
             created_at=now,
             updated_at=now,

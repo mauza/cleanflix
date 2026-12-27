@@ -246,6 +246,7 @@ class RenderPlan(BaseModel):
     mute_windows: list[MuteWindow] = Field(default_factory=list)
     total_removed_sec: float = 0.0
     total_muted_count: int = 0
+    scrub_subtitles: bool = True
 
 
 class JobStatus(StrEnum):

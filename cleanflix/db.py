@@ -23,6 +23,7 @@ from cleanflix.models import (
     RenderPlan,
     UserOverride,
 )
+from cleanflix.render.plan import compile_render_plan
 
 # Requeues allowed after a job was interrupted by a restart; the next interruption fails it
 MAX_INTERRUPTIONS = 2
@@ -39,10 +40,23 @@ def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
         ]
         if near:
             targets[hit.id] = min(near)[1]
-    for scene in old.visual_intervals:
-        for v in new.visual_intervals:
-            if min(v.end_sec, scene.end_sec) - max(v.start_sec, scene.start_sec) > 0:
-                targets.setdefault(scene.id, v.id)
+    # Several detections often cover one moment, so each new scene looks up the decision on the old one it
+    # overlaps most. A Keep needs half of the new scene: the rest is footage the user never saw.
+    decided = {ov.target_id: ov for ov in old.overrides}
+    scenes: list[UserOverride] = []
+    for v in new.visual_intervals:
+        overlap, was = max(
+            (
+                (min(v.end_sec, s.end_sec) - max(v.start_sec, s.start_sec), s.id)
+                for s in old.visual_intervals
+                if s.id in decided
+            ),
+            default=(0.0, ""),
+        )
+        keeps = overlap > 0 and decided[was].force_action == "keep"
+        if overlap > (0.5 * (v.end_sec - v.start_sec) if keeps else 0.0):
+            scenes.append(decided[was].model_copy(update={"target_id": v.id}))
+            targets[was] = v.id
     # Something the user asked to filter stays filtered even if the new scan no longer finds it
     forced = {ov.target_id for ov in old.overrides if ov.force_action == "filter"} - targets.keys()
     new.audio_hits += [h for h in old.audio_hits if h.id in forced]
@@ -53,8 +67,8 @@ def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
     new.overrides = [
         ov.model_copy(update={"target_id": targets[ov.target_id]})
         for ov in old.overrides
-        if ov.target_id in targets
-    ]
+        if ov.target_id in targets and (ov.target_type == "audio" or ov.target_id in forced)
+    ] + scenes
 
 
 SCHEMA_SQL = """
@@ -171,6 +185,9 @@ class CleanFlixDB:
             row = conn.execute("SELECT data_json FROM profiles WHERE id = ?", (profile_id,)).fetchone()
         return FilterProfile.model_validate_json(row["data_json"]) if row else None
 
+    def profile_or_default(self, profile_id: str) -> FilterProfile:
+        return self.get_profile(profile_id) or self.get_profile("default") or FilterProfile()
+
     def save_profile(self, profile: FilterProfile) -> FilterProfile:
         now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
@@ -262,6 +279,13 @@ class CleanFlixDB:
         manifest = self.get_manifest(media_id)
         if manifest is None:
             raise KeyError(f"Manifest not found: {media_id}")
+        known = {x.id for x in [*manifest.audio_hits, *manifest.visual_intervals]}
+        known |= {ov.target_id for ov in manifest.overrides}
+        if any(ov.target_id not in known for ov in overrides):
+            raise ValueError("This was checked again in the meantime. Look at the new list and try again.")
+        if manifest.published is None and manifest.media.clean_output_path:
+            # A copy from before this was recorded: what the rules gave until now is the best guess of it
+            manifest.published = compile_render_plan(manifest, self.profile_or_default("default"))
         manifest.overrides = overrides
         return self.save_manifest(manifest)
 

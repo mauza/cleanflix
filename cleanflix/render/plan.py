@@ -7,6 +7,7 @@ from cleanflix.models import (
     FilterManifest,
     FilterProfile,
     MuteWindow,
+    ProfanityCategory,
     RenderPlan,
     SkipInterval,
     UserOverride,
@@ -147,7 +148,10 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
     skips = _merge_skip_intervals(raw_skips, merge_gap_sec=profile.merge_gap_sec)
     keep_segments = _compute_keep_segments(duration, skips) if duration > 0 else []
 
-    # 2. Audio mute windows
+    # 2. Audio mute windows. Words muted by hand or by the user's own list follow the chosen way of muting
+    own_words = profile.audio_rules.get(ProfanityCategory.CUSTOM, AudioAction.KEEP)
+    if own_words == AudioAction.KEEP:
+        own_words = AudioAction.MUTE_VOCAL
     pad_before = profile.mute_pad_before_ms / 1000.0
     pad_after = profile.mute_pad_after_ms / 1000.0
     raw_mutes: list[MuteWindow] = []
@@ -159,9 +163,9 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
         if ov and ov.force_action == "keep":
             continue
         if ov and ov.force_action == "filter":
-            action = profile.audio_rules.get(hit.category, AudioAction.MUTE_VOCAL)
+            action = profile.audio_rules.get(hit.category, AudioAction.KEEP)
             if action == AudioAction.KEEP:
-                action = AudioAction.MUTE_VOCAL
+                action = own_words
         else:
             if term_lower in allow_words:
                 continue
@@ -170,7 +174,7 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
             if hit.confidence < profile.min_audio_confidence and term_lower not in block_words:
                 continue
             action = (
-                AudioAction.MUTE_VOCAL
+                own_words
                 if term_lower in block_words
                 else profile.audio_rules.get(hit.category, AudioAction.KEEP)
             )
@@ -206,6 +210,7 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
         mute_windows=mutes,
         total_removed_sec=total_removed,
         total_muted_count=len({i for m in mutes for i in m.source_ids}),
+        scrub_subtitles=profile.scrub_subtitles,
     )
 
 
@@ -213,8 +218,9 @@ def count_changes(published: RenderPlan, current: RenderPlan) -> int:
     """How many words and scenes would differ if the published copy were made again from the current plan."""
 
     def edits(plan: RenderPlan) -> dict[tuple[str, ...], tuple]:
-        mutes = {(i,): (w.action,) for w in plan.mute_windows for i in w.source_ids}
+        mutes = {(i,): (w.start_sec, w.end_sec, w.action) for w in plan.mute_windows for i in w.source_ids}
         return mutes | {tuple(s.source_ids): (s.start_sec, s.end_sec) for s in plan.skip_intervals}
 
     old, new = edits(published), edits(current)
-    return sum(old.get(key) != new.get(key) for key in old.keys() | new.keys())
+    changed = sum(old.get(key) != new.get(key) for key in old.keys() | new.keys())
+    return changed + (published.scrub_subtitles != current.scrub_subtitles)

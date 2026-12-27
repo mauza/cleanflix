@@ -377,14 +377,19 @@ def create_app(
                 media = plex.get_media_item(rating_key)
             except (httpx.HTTPError, KeyError, ValueError) as exc:
                 log.warning("Plex has no details for %s: %s", media_id, exc)
+        jobs = [j for j in db.list_jobs(limit=500) if j.media_id == media_id]
+        if media is None and jobs:  # A file added by its path, still in the queue
+            media = MediaItem.model_validate(db.get_job(jobs[0].id)[1]["media"])
         if media is None:
             raise HTTPException(status_code=404, detail="Film not found")
-        clean_key = None
+        clean_key = server_id = None
         if plex.configured:
-            clean_key = plex.clean_copies(media.kind).get(compute_clean_output_path(media, cfg))
-        plan = (
-            compile_render_plan(manifest, db.get_profile(profile_id) or FilterProfile()) if manifest else None
-        )
+            try:
+                clean_key = plex.clean_copies(media.kind).get(compute_clean_output_path(media, cfg))
+                server_id = plex.server_id()
+            except httpx.HTTPError as exc:
+                log.warning("Plex cannot say whether %s has a clean copy: %s", media_id, exc)
+        plan = compile_render_plan(manifest, db.profile_or_default(profile_id)) if manifest else None
         clips = cfg.clips_dir / hashlib.sha1(media_id.encode("utf-8")).hexdigest()[:16]
         return {
             "media": media,
@@ -399,8 +404,8 @@ def create_app(
             },
             "estimate_sec": {t: estimate(db, media, t) for t in (JobType.FULL, JobType.RENDER_ONLY)},
             "clean_rating_key": clean_key,
-            "plex_server_id": plex.server_id() if clean_key else None,
-            "jobs": with_eta(db, [j for j in db.list_jobs() if j.media_id == media_id]),
+            "plex_server_id": server_id,
+            "jobs": with_eta(db, jobs),
         }
 
     @app.get("/api/library/shows")
@@ -490,8 +495,7 @@ def create_app(
         manifest = db.get_manifest(media_id)
         if manifest is None:
             raise HTTPException(status_code=404, detail="Manifest not found")
-        profile = db.get_profile(profile_id) or FilterProfile()
-        return compile_render_plan(manifest, profile)
+        return compile_render_plan(manifest, db.profile_or_default(profile_id))
 
     @app.get("/api/manifests/{media_id:path}/export-mcf")
     def export_manifest_mcf(media_id: str, _owner=Depends(require_owner)) -> dict[str, Any]:
@@ -522,6 +526,8 @@ def create_app(
             return db.update_overrides(media_id, payload.overrides)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/manifests/{media_id:path}")
     def get_manifest(media_id: str, _owner=Depends(require_owner)):
@@ -573,13 +579,15 @@ def create_app(
 
     @app.post("/api/jobs/show")
     def enqueue_show_jobs(req: EnqueueShowRequest, _owner=Depends(require_owner)) -> dict[str, Any]:
-        """Queue an entire TV show or single season for cleaning."""
+        """Queue the episodes of a show, or of one season, that have no clean copy yet."""
         plex = PlexClient(cfg)
         if not plex.configured:
             raise HTTPException(status_code=400, detail="Plex is not configured")
         episodes = plex.list_show_episodes(req.show_rating_key)
         if req.season_number is not None:
             episodes = [ep for ep in episodes if ep.season_number == req.season_number]
+        clean = plex.clean_copies(MediaKind.EPISODE)
+        episodes = [ep for ep in episodes if compute_clean_output_path(ep, cfg) not in clean]
         jobs: list[JobRecord] = []
         for ep in episodes:
             job = JobRecord(

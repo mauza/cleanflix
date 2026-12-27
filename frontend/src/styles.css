@@ -120,7 +120,9 @@ dialog[open] { animation: rise 200ms var(--ease); }
 
 .problem { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; padding: 14px 16px; border-radius: var(--radius); background: var(--mute-soft); }
 .problem > svg { flex: none; margin-top: 2px; color: var(--mute); }
-.problem > div { flex: 1 1 220px; }
+.problem > div { flex: 1 1 220px; min-width: 0; }
+.problem summary { min-height: 44px; font-weight: 550; text-decoration: underline; text-underline-offset: 3px; }
+.problem code { display: block; font-family: inherit; font-size: 0.875rem; overflow-wrap: anywhere; }
 .empty { padding: 48px 16px; text-align: center; color: var(--muted); }
 .empty strong { color: var(--text); font-size: 1.125rem; }
 .toasts { position: fixed; inset: auto 16px 24px; z-index: 40; display: flex; justify-content: center; pointer-events: none; }

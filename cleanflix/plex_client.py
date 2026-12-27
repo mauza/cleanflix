@@ -160,10 +160,8 @@ class PlexClient:
             section_id = self.settings.plex_movies_section_id
             params: dict[str, str | int] = {"editionTitle": self.settings.plex_edition_name}
         else:
-            section_id = self.settings.plex_clean_tv_section_id
+            section_id = self.settings.plex_clean_tv_section_id or self.settings.plex_tv_section_id
             params = {"type": 4}
-        if not section_id:
-            return {}
         data = self._get_json(f"/library/sections/{section_id}/all", params=params)
         return {
             self._map_plex_path_to_host(part["file"]): str(raw["ratingKey"])

@@ -11,6 +11,7 @@ from cleanflix.api import create_app
 from cleanflix.auth import PlexAuthError, PlexAuthProvider
 from cleanflix.config import Settings
 from cleanflix.db import CleanFlixDB
+from cleanflix.media_io import compute_clean_output_path
 from cleanflix.models import (
     AudioHit,
     FilterManifest,
@@ -24,6 +25,7 @@ from cleanflix.models import (
     VisualCategory,
     VisualInterval,
 )
+from cleanflix.plex_client import PlexClient
 from cleanflix.render.plan import compile_render_plan
 
 
@@ -305,6 +307,38 @@ def test_film_page_counts_changes_that_are_not_in_plex_yet(tmp_path: Path) -> No
     keep = {"overrides": [{"target_id": "a1", "target_type": "audio", "force_action": "keep"}]}
     assert client.put("/api/manifests/file:abc/overrides", json=keep).status_code == 200
     assert client.get("/api/media/file:abc").json()["pending_changes"] == 1
+
+
+def test_cleaning_a_show_skips_episodes_that_are_ready(tmp_path: Path, monkeypatch) -> None:
+    client = _make_client(tmp_path)
+    cfg = client.app.state.settings
+    episodes = [
+        MediaItem(
+            media_id=f"plex:{n}",
+            kind=MediaKind.EPISODE,
+            title="Show",
+            show_title="Show",
+            season_number=1,
+            episode_number=n,
+            source_path=f"{cfg.tv_source_root}/Show/Season 01/E{n}.mkv",
+        )
+        for n in (1, 2, 3)
+    ]
+    ready = {compute_clean_output_path(episodes[0], cfg): "900"}
+    monkeypatch.setattr(PlexClient, "configured", True)
+    monkeypatch.setattr(PlexClient, "list_show_episodes", lambda self, key: episodes)
+    monkeypatch.setattr(PlexClient, "clean_copies", lambda self, kind: ready)
+    reply = client.post("/api/jobs/show", json={"show_rating_key": "1"}).json()
+    assert [j["media_id"] for j in reply["jobs"]] == ["plex:2", "plex:3"]
+
+
+def test_a_file_added_by_path_has_a_page_while_it_waits(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    film = tmp_path / "New Film (2020).mkv"
+    film.touch()
+    job = client.post("/api/jobs", json={"source_path": str(film)}).json()
+    page = client.get(f"/api/media/{job['media_id']}").json()
+    assert page["media"]["title"].startswith("New Film") and page["jobs"][0]["id"] == job["id"]
 
 
 def test_retry_after_the_check_only_repeats_the_render(tmp_path: Path) -> None:

@@ -21,12 +21,12 @@ export function useApp(): AppState {
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong. Try again.");
 
-/** Call `fn` whenever one of the jobs that match finishes, fails or is cancelled. */
+/** Call `fn` whenever one of the jobs that match finishes, fails, is cancelled or has saved its check. */
 export function useJobEnd(matches: (job: Job) => boolean, fn: () => void) {
   const { jobs } = useApp();
   const ended = jobs
-    .filter((j) => !isActive(j) && matches(j))
-    .map((j) => j.id)
+    .filter((j) => matches(j) && (!isActive(j) || j.stage_started.make))
+    .map((j) => `${j.id} ${j.status}`)
     .join();
   const last = useRef(ended);
   useEffect(() => {

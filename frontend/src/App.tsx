@@ -87,9 +87,15 @@ function Shell({ canSignOut, onSignedOut }: { canSignOut: boolean; onSignedOut: 
     loaded.current = true;
     refreshProfiles().catch((e) => toast(errorText(e), "error"));
   }, [refreshProfiles, toast]);
+  const statuses = jobs.map((j) => j.status).join();
+  const checkerOffline = Boolean(status?.vlm.enabled && !status.vlm.reachable);
   useEffect(() => {
-    api.status().then(setStatus, () => {});
-  }, [active]);
+    const check = () => void api.status().then(setStatus, () => {});
+    check();
+    if (!checkerOffline) return;
+    const every = window.setInterval(check, 60000);
+    return () => window.clearInterval(every);
+  }, [statuses, checkerOffline]);
 
   useEffect(() => {
     if (!toastState) return;
@@ -165,7 +171,7 @@ function Shell({ canSignOut, onSignedOut }: { canSignOut: boolean; onSignedOut: 
             Set the Plex address and token on the server, then restart CleanFlix.
           </Problem>
         )}
-        {status?.vlm.enabled && !status.vlm.reachable && (
+        {checkerOffline && (
           <Problem title="The scene checker is offline">
             New films wait in the queue until it is back. Films already checked can still be updated.
           </Problem>

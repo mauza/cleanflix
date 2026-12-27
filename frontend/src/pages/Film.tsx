@@ -11,13 +11,14 @@ import {
   isRunning,
   maskWord,
   maskedLine,
+  masker,
   runtime,
   timecode,
 } from "../format";
 import { navigate } from "../router";
 import { errorText, useApp, useJobEnd, usePageTitle } from "../state";
 import type { AudioHit, FilmDetails, Job, UserOverride, VisualInterval } from "../types";
-import { Bar, Empty, Menu, Poster, Problem, Rows, Segmented, Steps, timeLeft } from "../ui";
+import { Bar, Empty, Failure, Menu, Poster, Problem, Rows, Segmented, Steps, timeLeft } from "../ui";
 
 type Action = "keep" | "filter";
 type State = Action | "in-scene";
@@ -73,6 +74,7 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
   const overrides = edits ?? manifest?.overrides ?? [];
   const job = jobs.find((j) => j.media_id === mediaId && isActive(j));
   const last = jobs.find((j) => j.media_id === mediaId) ?? film?.jobs[0];
+  const mask = useMemo(() => masker(manifest?.audio_hits ?? []), [manifest]);
   const { scenes, cleared, hits } = useMemo(() => review(film, overrides), [film, overrides]);
 
   function save(changes: UserOverride[]) {
@@ -162,7 +164,8 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
   const watchUrl = film.clean_rating_key && film.plex_server_id && plexUrl(film.plex_server_id, film.clean_rating_key);
   const outOfDate = Boolean(watchUrl && film.pending_changes);
   const failed = !job && last?.status === "failed" ? last : null;
-  const totals = plan && `${count(plan.total_muted_count, "word")} muted and ${count(plan.skip_intervals.length, "scene").toLowerCase()} removed`;
+  const removed = scenes.filter((s) => s.state === "filter").length;
+  const totals = plan && `${count(plan.total_muted_count, "word")} muted and ${count(removed, "scene")} removed`.toLowerCase();
   const shorter = plan && plan.total_removed_sec >= 1 ? `, ${runtimeShort(plan.total_removed_sec)} shorter` : "";
   const visible = <T extends { state: State }>(list: T[]) =>
     list.filter((x) => filter === "all" || (x.state === "keep") === (filter === "keep"));
@@ -215,34 +218,33 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
               .filter(Boolean)
               .join(" · ")}
           </p>
-          {failed ? (
-            <Problem
-              title={failed.stage_message || "The last try did not finish."}
+          {(!failed || watchUrl) && <p className="film-status">{status}</p>}
+          {failed && (
+            <Failure
+              job={failed}
               action={
                 <button className="btn" disabled={busy} onClick={() => run(() => api.retryJob(failed.id))}>
                   Try again
                 </button>
               }
-            >
-              {failed.error}
-            </Problem>
-          ) : (
-            <p className="film-status">{status}</p>
+            />
           )}
           {job && (
             <>
               {isRunning(job) && <Bar value={job.progress} label="Progress" />}
               {isRunning(job) && <Steps job={job} />}
-              <div className="actions">
-                <button className="btn" disabled={busy} onClick={() => run(() => api.cancelJob(job.id))}>
-                  Cancel
-                </button>
-              </div>
+              {job.status !== "publishing" && (
+                <div className="actions">
+                  <button className="btn" disabled={busy} onClick={() => run(() => api.cancelJob(job.id))}>
+                    Cancel
+                  </button>
+                </div>
+              )}
             </>
           )}
           {!job && (
             <div className="actions">
-              {!failed && primary}
+              {(!failed || watchUrl) && primary}
               {profiles.length > 1 && (
                 <label className="select">
                   <span>Rules</span>
@@ -333,7 +335,7 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
             )}
             <WordGroups
               hits={shownHits}
-              all={manifest.audio_hits}
+              mask={mask}
               spelled={showWords}
               afterClips={film.after_clips}
               onChange={setWords}
@@ -387,9 +389,16 @@ function review(film: FilmDetails | null, overrides: UserOverride[]) {
     if (prev && v.start_sec < Math.max(...prev.parts.map((p) => p.end_sec))) {
       prev.ids.push(v.id);
       prev.parts.push(v);
-      prev.end = Math.max(prev.end, scene.end);
       prev.trimmed ||= scene.trimmed;
-      if (scene.state === "filter") prev.state = "filter";
+      if (scene.state === prev.state) {
+        prev.start = Math.min(prev.start, scene.start);
+        prev.end = Math.max(prev.end, scene.end);
+      } else if (scene.state === "filter") {
+        // Only part of the moment is removed: show that part
+        prev.state = "filter";
+        prev.start = scene.start;
+        prev.end = scene.end;
+      }
     } else list.push(scene);
   }
   const hits = manifest.audio_hits.map((h) => ({
@@ -488,7 +497,7 @@ function SceneRow({ scene, onChange }: { scene: Scene; onChange: (change: Partia
 
 function WordGroups(props: {
   hits: (AudioHit & { state: State })[];
-  all: AudioHit[];
+  mask: (text: string) => string;
   spelled: boolean;
   afterClips: Record<string, string>;
   onChange: (hits: AudioHit[], action: Action) => void;
@@ -501,7 +510,7 @@ function WordGroups(props: {
       {sorted.map(([term, hits]) => {
         const open = hits.filter((h) => h.state !== "in-scene");
         const muted = open.filter((h) => h.state === "filter").length;
-        const word = props.spelled ? term : maskWord(term, hits[0].category);
+        const word = props.spelled ? term : maskWord(term);
         return (
           <li key={term} className="word-group">
             <details>
@@ -544,13 +553,13 @@ function WordGroups(props: {
 
 function WordRow(props: {
   hit: AudioHit & { state: State };
-  all: AudioHit[];
+  mask: (text: string) => string;
   spelled: boolean;
   afterClips: Record<string, string>;
   onChange: (hits: AudioHit[], action: Action) => void;
 }) {
   const { hit } = props;
-  const line = props.spelled ? null : maskedLine(hit, props.all);
+  const line = props.spelled ? null : maskedLine(hit, props.mask);
   const after = props.afterClips[hit.id];
   return (
     <li className="word">
@@ -567,7 +576,7 @@ function WordRow(props: {
             hit.context_text || hit.word
           )}
         </span>
-        {hit.llm_keep_reason && <span className="muted">Seems harmless: {hit.llm_keep_reason}</span>}
+        {hit.llm_keep_reason && <span className="muted">Seems harmless: {props.spelled ? hit.llm_keep_reason : props.mask(hit.llm_keep_reason)}</span>}
       </span>
       <span className="row-actions">
         {hit.clip_path && <Listen label={after ? "Before" : "Listen"} src={clipUrl(hit.clip_path)} />}

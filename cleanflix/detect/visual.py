@@ -525,17 +525,22 @@ def _trim_scene_edges(
         hit.end_sec = subs[-1 - trail][-1][0] + frame_step
 
 
+# A model may balk at a picture now and then; more often than this in one film, it is broken
+MAX_UNSEEN_WINDOWS = 5
+UNSEEN_TEXT = "The scene checker could not judge this moment, so it is taken out to be safe."
+
+
 def sweep_scenes_with_vlm(
     frames: list[tuple[float, Path]],
     settings: Settings,
     advisory: AdvisorySummary | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
-    unreadable: list[float] | None = None,
 ) -> list[SceneHit]:
     """Find intimate scenes NudeNet can't see: coarse 48 s VLM sweep, then re-check flagged spans in 16 s windows.
 
     Same-category fine windows separated by at most one benign window merge, so a montage becomes one scene.
-    Start times of fine windows the VLM gave no usable answer for are appended to unreadable.
+    A fine window without a usable answer, even when asked again, is taken out unseen. Raises when there are
+    many: then the model is not working.
     """
     if not frames:
         return []
@@ -559,14 +564,19 @@ def sweep_scenes_with_vlm(
                 spans.append((s, e))
 
     hits: list[SceneHit] = []
+    unseen = 0
     per_window = max(1, round(FINE_WINDOW_SEC / frame_step))
     for span_start, span_end in spans:
         span_frames = [(ts, fp) for ts, fp in frames if span_start <= ts < span_end]
         windows = [span_frames[i : i + per_window] for i in range(0, len(span_frames), per_window)]
         for window, verdict in zip(windows, _verify_windows(windows, settings, advisory)):
-            if verdict is None and unreadable is not None:
-                unreadable.append(window[0][0])
-            if not verdict or not _flagged(verdict):
+            verdict = verdict or verify_window_with_vlm(window, settings, advisory)
+            if verdict is None:
+                unseen += 1
+                if unseen > MAX_UNSEEN_WINDOWS:
+                    raise VisionUnavailable("the vision model gives no usable answers")
+                verdict = VisualCategory.EXPLICIT_NUDITY, 1.0, UNSEEN_TEXT
+            if not _flagged(verdict):
                 continue
             cat, conf, desc = verdict
             start, end = window[0][0], window[-1][0] + frame_step
@@ -618,11 +628,11 @@ def detect_visual_scenes(
     media_id_safe: str,
     advisory: AdvisorySummary | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
-) -> tuple[list[VisualInterval], str, list[str]]:
+) -> tuple[list[VisualInterval], str]:
     """Run Stage 1B visual detection on sampled frames.
 
     Always scans: IMDb's crowd-voted "None" (or a mis-scraped one) is not proof a film is clean. Raises when
-    a detector could not run, for the same reason. Returns (intervals, detector_version, warnings).
+    a detector could not run, for the same reason.
     """
     if not frames:
         raise RuntimeError("no frames could be read from the video")
@@ -635,11 +645,8 @@ def detect_visual_scenes(
     # NudeNet only fires on exposed skin (and misfires on costumes/fights), so clothed, under-the-sheets
     # or montage sex scenes are found by sweeping the whole film with the VLM regardless of NudeNet.
     sweep_hits: list[SceneHit] = []
-    unreadable: list[float] = []
     if settings.vlm_enabled:
-        sweep_hits = sweep_scenes_with_vlm(
-            frames, settings, advisory=advisory, progress_cb=progress_cb, unreadable=unreadable
-        )
+        sweep_hits = sweep_scenes_with_vlm(frames, settings, advisory=advisory, progress_cb=progress_cb)
         detector_ver = f"{detector_ver}+vlm-sweep"
     vlm_sweep_intervals: list[VisualInterval] = []
     for hit in sweep_hits:
@@ -659,15 +666,8 @@ def detect_visual_scenes(
             )
         )
 
-    warnings = (
-        [
-            f"{len(unreadable)} short moment(s) could not be checked, the first at {format_timestamp(unreadable[0])[:8]}."
-        ]
-        if unreadable
-        else []
-    )
     if not clusters and not vlm_sweep_intervals:
-        return [], detector_ver, warnings
+        return [], detector_ver
 
     if progress_cb:
         progress_cb(0.75, "Verifying candidate scenes with VLM and snapping to shot cuts")
@@ -740,4 +740,4 @@ def detect_visual_scenes(
     intervals.sort(key=lambda iv: iv.start_sec)
     if settings.vlm_enabled:
         detector_ver = f"{detector_ver}+{settings.vlm_model}"
-    return intervals, detector_ver, warnings
+    return intervals, detector_ver

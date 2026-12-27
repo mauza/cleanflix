@@ -189,6 +189,25 @@ def test_subtitle_scrub_and_resync() -> None:
     assert out[1].start_sec == 15.0
     assert out[1].end_sec == 18.0
 
+    # A word that was judged on the soundtrack reads the way it sounds
+    def hit(start: float, term: str, category: ProfanityCategory) -> AudioHit:
+        return AudioHit(
+            id=term, start_sec=start, end_sec=start + 0.4, word=term, matched_term=term, category=category
+        )
+
+    cues = [
+        SrtCue(start_sec=2.0, end_sec=4.0, text="Damn, what the fuck?"),
+        SrtCue(start_sec=30.0, end_sec=32.0, text="Damn, what the fuck?"),
+    ]
+    out = transform_subtitles(
+        cues,
+        [],
+        profile,
+        muted=[hit(2.1, "damn", ProfanityCategory.MILD)],
+        kept=[hit(3.0, "fuck", ProfanityCategory.F_WORD)],
+    )
+    assert [c.text for c in out] == ["D***, what the fuck?", "Damn, what the f***?"]
+
 
 def test_mcf_roundtrip_and_offset() -> None:
     media = MediaItem(

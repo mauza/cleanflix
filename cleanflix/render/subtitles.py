@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from cleanflix.detect.audio import SrtCue, parse_srt_text
-from cleanflix.models import AudioAction, FilterProfile, SkipInterval
-from cleanflix.profanity import ProfanityMatcher
+from cleanflix.models import AudioAction, AudioHit, FilterProfile, SkipInterval
+from cleanflix.profanity import ProfanityMatcher, normalize_token
+
+# How far a subtitle may be off from the speech it belongs to
+SYNC_SEC = 1.0
 
 
 def format_srt_time(seconds: float) -> str:
@@ -35,13 +39,24 @@ def transform_subtitles(
     cues: list[SrtCue],
     skips: list[SkipInterval],
     profile: FilterProfile,
+    muted: Sequence[AudioHit] = (),
+    kept: Sequence[AudioHit] = (),
 ) -> list[SrtCue]:
-    """Scrub profanity from subtitles and shift timestamps across removed visual scenes."""
+    """Scrub profanity from subtitles and shift timestamps across removed visual scenes.
+
+    A word that was judged on the soundtrack (muted or kept) reads the way it sounds; the rules decide the rest.
+    """
     active_cats = {cat for cat, act in profile.audio_rules.items() if act != AudioAction.KEEP}
     matcher = ProfanityMatcher(
         custom_block_words=profile.custom_block_words,
         custom_allow_words=profile.custom_allow_words,
     )
+
+    def words(hits: Sequence[AudioHit], cue: SrtCue) -> set[str]:
+        near = [
+            h for h in hits if h.end_sec > cue.start_sec - SYNC_SEC and h.start_sec < cue.end_sec + SYNC_SEC
+        ]
+        return {normalize_token(w) for h in near for w in (h.word, h.matched_term)} - {""}
 
     out: list[SrtCue] = []
     for cue in cues:
@@ -50,7 +65,9 @@ def transform_subtitles(
         # Drop cues completely eliminated by a skipped scene
         if new_end - new_start < 0.08:
             continue
-        text = matcher.scrub_text(cue.text, active_cats) if profile.scrub_subtitles else cue.text
+        text = cue.text
+        if profile.scrub_subtitles:
+            text = matcher.scrub_text(text, active_cats, also=words(muted, cue), never=words(kept, cue))
         out.append(SrtCue(start_sec=round(new_start, 3), end_sec=round(new_end, 3), text=text))
     return out
 

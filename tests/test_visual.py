@@ -113,11 +113,10 @@ def test_detect_visual_scenes_sweeps_without_advisory_or_nudenet_hits(monkeypatc
     )
     # An IMDb "None" with no notes (unvoted episode, mis-scraped page) must not skip the scan
     advisory = AdvisorySummary(sex_nudity_severity="none")
-    intervals, ver, warnings = visual.detect_visual_scenes(
+    intervals, ver = visual.detect_visual_scenes(
         tmp_path / "x.mkv", probe, frames, settings, "m", advisory=advisory
     )
 
-    assert warnings == []
     assert "vlm-sweep" in ver
     assert [iv.category for iv in intervals] == [VisualCategory.SEX_EXPLICIT]
     assert intervals[0].start_sec <= 100.0 and intervals[0].end_sec >= 180.0
@@ -183,15 +182,27 @@ def test_vision_outage_fails_the_scan_instead_of_passing_the_film_as_clean(monke
     frames = [(float(t), Path("f.jpg")) for t in range(6000)]
     with pytest.raises(visual.VisionUnavailable):
         visual.sweep_scenes_with_vlm(frames, Settings(visual_sample_fps=1.0))
-    assert len(sent) < 40  # retried, then gave up without trying the whole film
+    assert len(sent) < 250  # retried, then gave up: the whole film would be 500
 
 
-def test_moments_the_vision_model_cannot_judge_are_reported(monkeypatch) -> None:
+def test_a_moment_the_vision_model_cannot_judge_is_taken_out(monkeypatch) -> None:
+    fine = (VisualCategory.FALSE_POSITIVE, 0.9, "")
+
+    def judge(window, settings, advisory=None, must_include=None):
+        return None if any(t == 42.0 for t, _ in window) else fine
+
+    monkeypatch.setattr(visual, "verify_window_with_vlm", judge)
+    frames = [(float(t), Path("f.jpg")) for t in range(600)]
+    (hit,) = visual.sweep_scenes_with_vlm(frames, Settings(visual_sample_fps=1.0))
+    assert hit.start_sec <= 42.0 < hit.end_sec and hit.end_sec - hit.start_sec <= 16.0
+    assert hit.category == VisualCategory.EXPLICIT_NUDITY and "to be safe" in hit.description
+
+
+def test_a_vision_model_that_never_answers_usefully_fails_the_scan(monkeypatch) -> None:
     _vlm_replies(monkeypatch, 400)
-    unreadable: list[float] = []
-    frames = [(float(t), Path("f.jpg")) for t in range(48)]
-    assert visual.sweep_scenes_with_vlm(frames, Settings(visual_sample_fps=1.0), unreadable=unreadable) == []
-    assert unreadable == [0.0, 16.0, 32.0]
+    frames = [(float(t), Path("f.jpg")) for t in range(600)]
+    with pytest.raises(visual.VisionUnavailable):
+        visual.sweep_scenes_with_vlm(frames, Settings(visual_sample_fps=1.0))
 
 
 def test_snapping_to_shots_never_exposes_flagged_footage() -> None:

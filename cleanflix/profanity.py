@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from cleanflix.models import ProfanityCategory
@@ -326,12 +327,21 @@ class ProfanityMatcher:
         # A stem compound keeps its joined spelling ("shit-box" is "shitbox", not a second "shit")
         return (joined if len(norm_parts) > 1 and cat in STEM_TERMS.values() else term), cat
 
-    def scrub_text(self, text: str, active_categories: set[ProfanityCategory]) -> str:
-        """Replace matched profanity in subtitle text with masked characters (e.g. f***)."""
-        if not text or not active_categories:
+    def scrub_text(
+        self,
+        text: str,
+        active_categories: set[ProfanityCategory],
+        also: Collection[str] = (),
+        never: Collection[str] = (),
+    ) -> str:
+        """Replace matched profanity in subtitle text with masked characters (e.g. f***).
+
+        also/never: normalized words to mask or leave in this text whatever their category.
+        """
+        if not text:
             return text
 
-        terms: list[str] = []
+        terms: list[str] = [re.escape(word) for word in also]
         for term, cat in self.single_terms.items():
             if cat in active_categories:
                 terms.append(re.escape(term))
@@ -352,7 +362,7 @@ class ProfanityMatcher:
         def _mask(m: re.Match[str]) -> str:
             raw = m.group(0)
             tok = normalize_token(raw)
-            if tok in self.allow or _is_stem_exception(tok):
+            if tok not in also and (tok in never or tok in self.allow or _is_stem_exception(tok)):
                 return raw
             if len(raw) <= 2:
                 return "*" * len(raw)

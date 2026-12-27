@@ -47,7 +47,7 @@ export function Activity() {
           <div>
             <div className="now-head">
               <h2>{name(job)}</h2>
-              {cancel(job)}
+              {job.status !== "publishing" && cancel(job)}
             </div>
             <p className="sentence">{timeLeft(job)}</p>
             <Bar value={job.progress} label={`${job.display_name} progress`} />
@@ -90,7 +90,6 @@ export function Activity() {
                   <span className={job.status === "failed" ? "status failed" : "muted"}>
                     {job.status === "cancelled" ? "Cancelled" : job.stage_message || "Did not finish."}
                   </span>
-                  {job.status === "failed" && <span className="muted">{job.error}</span>}
                 </span>
                 <time className="muted">{ago(job.finished_at ?? job.updated_at)}</time>
                 {job.status !== "completed" && !jobs.some((j) => j.media_id === job.media_id && j.created_at > job.created_at) && (

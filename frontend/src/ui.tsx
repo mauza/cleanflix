@@ -123,10 +123,24 @@ export function Problem(props: { title: string; children?: ReactNode; action?: R
       <AlertTriangle aria-hidden="true" size={20} />
       <div>
         <strong>{props.title}</strong>
-        {props.children && <p>{props.children}</p>}
+        {props.children && <div>{props.children}</div>}
       </div>
       {props.action}
     </div>
+  );
+}
+
+/** Why a job failed, in words, with the raw error for whoever has to repair it. */
+export function Failure({ job, action }: { job: Job; action?: ReactNode }) {
+  return (
+    <Problem title={job.stage_message || "This did not finish."} action={action}>
+      {job.error && (
+        <details>
+          <summary>Technical details</summary>
+          <code>{job.error}</code>
+        </details>
+      )}
+    </Problem>
   );
 }
 

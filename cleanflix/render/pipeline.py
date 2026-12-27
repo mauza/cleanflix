@@ -62,7 +62,14 @@ def run_render(
         clean_srt_path: Path | None = None
         cues = extract_subtitle_cues(local_video, probe, work_dir)
         if cues:
-            cleaned_cues = transform_subtitles(cues, plan.skip_intervals, profile)
+            muted_ids = {i for w in plan.mute_windows for i in w.source_ids}
+            cleaned_cues = transform_subtitles(
+                cues,
+                plan.skip_intervals,
+                profile,
+                muted=[h for h in manifest.audio_hits if h.id in muted_ids],
+                kept=[h for h in manifest.audio_hits if h.id not in muted_ids],
+            )
             clean_srt_path = write_srt_file(cleaned_cues, work_dir / "clean.en.srt")
 
         # 2. Audio (vocal-only / center-channel / cosine-faded profanity muting)

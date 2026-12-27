@@ -7,7 +7,7 @@ Self-hosted VidAngel-style content filter for Plex **Movies** and **TV Shows**.
 1. **Copy**: One copy of the film goes to local scratch and serves every later step. Detection and rendering never read from the media share.
 2. **Check** (`detect/`), once per file:
    - **Sound**: Word-level speech-to-text (Cohere Transcribe 2.0 Nano, `faster-whisper` as fallback) is cross-checked with the subtitles. A local LLM sorts out words with innocent meanings.
-   - **Picture**: One frame a second, decoded on the GPU and tone-mapped from HDR. NudeNet flags skin, and a multimodal model looks at the whole film and at every flagged moment. Films that the IMDb Parents Guide lists as free of sex and nudity skip this.
+   - **Picture**: One frame a second, decoded on the GPU and tone-mapped from HDR. NudeNet flags skin, and a multimodal model looks at the whole film and at every flagged moment.
    - A check that cannot finish fails. A half-checked film is never published.
 3. **Make** (`render/`), from the check plus the rule set plus your own choices, so changing your mind never repeats the check:
    - **Words**: A speech separation model (Bandit v2) takes the voice out of the front channels for the length of the word. Music and effects keep playing.

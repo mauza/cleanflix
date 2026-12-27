@@ -230,8 +230,8 @@ export function ItemStatus({ item, job }: { item: LibraryItem; job?: Job }) {
   if (job && isActive(job)) {
     return <span className="status busy">{isRunning(job) ? `Cleaning, ${timeLeft(job)}` : "Waiting"}</span>;
   }
-  if (job?.status === "failed") return <span className="status failed">Did not finish</span>;
   if (item.clean_rating_key) return <span className="status ready">Ready</span>;
+  if (job?.status === "failed") return <span className="status failed">Did not finish</span>;
   if (item.has_manifest) return <span className="status">Checked</span>;
   const name = item.episode_title ?? item.title;
   return (

@@ -39,16 +39,22 @@ const matches = (p: FilterProfile, preset: (typeof PRESETS)[number]) =>
   SCENES.every((c) => (p.visual_rules[c] === "skip") === preset.scenes.includes(c)) &&
   WORDS.every((c) => (p.audio_rules[c] !== "keep") === preset.words.includes(c));
 
+// Unsaved changes stay while the user looks at another page
+let unsaved: FilterProfile | null = null;
+
 export function Rules() {
   usePageTitle("Rules");
   const { profiles, refreshProfiles, toast } = useApp();
-  const [id, setId] = useState("default");
+  const [id, setId] = useState(unsaved?.id ?? "default");
   const saved = profiles.find((p) => p.id === id) ?? profiles[0];
-  const [draft, setDraft] = useState<FilterProfile | null>(null);
+  const [draft, setDraft] = useState(unsaved);
   const [dialog, setDialog] = useState<"new" | "delete" | null>(null);
   const [saving, setSaving] = useState(false);
   const p = draft ?? saved;
   const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
+  useEffect(() => {
+    unsaved = dirty ? draft : null;
+  }, [dirty, draft]);
 
   useEffect(() => {
     if (!dirty) return;

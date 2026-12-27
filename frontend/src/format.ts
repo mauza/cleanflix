@@ -70,21 +70,23 @@ export function episodeCode(season?: number | null, episode?: number | null): st
   return `S${season ?? 0} E${episode ?? 0}`;
 }
 
-const MASKED: ProfanityCategory[] = ["f_word", "s_word", "slur", "sexual_language"];
-
 /** "f**k": readable enough to judge, without printing it on a screen the kids may see. */
-export function maskWord(text: string, category: ProfanityCategory): string {
-  if (!MASKED.includes(category)) return text;
+export function maskWord(text: string): string {
   return text.replace(/[\p{L}\p{N}]{3,}/gu, (w) => w[0] + "*".repeat(w.length - 2) + w[w.length - 1]);
 }
 
-/** Split a line around the hit's own word, masking that word and every other swear found in the film. */
-export function maskedLine(hit: AudioHit, all: AudioHit[]): { before: string; word: string; after: string } {
-  const terms = [...new Set(all.filter((h) => MASKED.includes(h.category)).map((h) => h.matched_term))]
+/** Masks every swear that was found in the film, wherever it stands in a text. */
+export function masker(all: AudioHit[]): (text: string) => string {
+  const terms = [...new Set(all.flatMap((h) => [h.matched_term, h.word]))]
     .sort((a, b) => b.length - a.length)
     .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const others = terms.length ? new RegExp(`\\p{L}*(?:${terms.join("|")})\\p{L}*`, "giu") : null;
-  const mask = (s: string) => (others ? s.replace(others, (w) => maskWord(w, "f_word")) : s);
+  // Whole words, so that "ass" leaves "class" alone; the strongest two in any compound
+  const swears = new RegExp(`(?<!\\p{L})(?:${terms.join("|")})(?!\\p{L})|\\p{L}*(?:fuck|shit)\\p{L}*`, "giu");
+  return (text) => (terms.length ? text.replace(swears, maskWord) : text);
+}
+
+/** Split a line around the hit's own word, masking that word and every other swear. */
+export function maskedLine(hit: AudioHit, mask: (text: string) => string) {
   const text = hit.context_text;
   // The context is centred on the hit, so with repeats the middle occurrence is the one meant
   const spots: number[] = [];
@@ -94,7 +96,7 @@ export function maskedLine(hit: AudioHit, all: AudioHit[]): { before: string; wo
   const at = spots.reduce((best, i) => (Math.abs(i - middle) < Math.abs(best - middle) ? i : best));
   return {
     before: mask(text.slice(0, at)),
-    word: maskWord(hit.word, hit.category),
+    word: maskWord(hit.word),
     after: mask(text.slice(at + hit.word.length)),
   };
 }
