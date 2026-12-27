@@ -130,7 +130,7 @@ def test_a_full_job_copies_the_film_once_and_records_what_it_published(setup, mo
     manifest = db.get_manifest(MEDIA.media_id)
     assert count_changes(manifest.published, compile_render_plan(manifest, FilterProfile())) == 0
     keep = UserOverride(target_id="a", target_type="audio", force_action="keep")
-    manifest = db.update_overrides(MEDIA.media_id, [keep])
+    manifest = db.update_overrides(MEDIA.media_id, [keep], db.get_manifest(MEDIA.media_id).created_at)
     assert count_changes(manifest.published, compile_render_plan(manifest, FilterProfile())) == 1
 
 
@@ -205,7 +205,7 @@ def test_decisions_survive_a_rescan_and_clearing_the_last_one(setup) -> None:
         "n3": "keep",
     }
     assert [h.id for h in saved.audio_hits] == ["n1", "n2", "gone"]
-    assert db.update_overrides(MEDIA.media_id, []).overrides == []
+    assert db.update_overrides(MEDIA.media_id, [], saved.created_at).overrides == []
     assert db.get_manifest(MEDIA.media_id).overrides == []
 
 
@@ -213,13 +213,14 @@ def test_keeping_a_scene_covers_every_detection_of_it_but_not_new_footage(setup)
     db, _, _ = setup
     keep = [UserOverride(target_id=i, target_type="visual", force_action="keep") for i in ("a", "b", "c")]
     scenes = [_scene("a", 100, 130), _scene("b", 110, 132), _scene("c", 500, 510)]
-    db.save_manifest(FilterManifest(media=MEDIA, visual_intervals=scenes, overrides=keep))
+    old = db.save_manifest(FilterManifest(media=MEDIA, visual_intervals=scenes, overrides=keep))
     rescan = [_scene("n1", 101, 131), _scene("n2", 112, 130), _scene("n3", 505, 560)]
     saved = db.save_new_scan(FilterManifest(media=MEDIA, visual_intervals=rescan))
     assert {o.target_id for o in saved.overrides} == {"n1", "n2"}
     # A page that still shows the old scan must not overwrite what was carried over
     with pytest.raises(ValueError, match="checked again"):
-        db.update_overrides(MEDIA.media_id, keep)
+        db.update_overrides(MEDIA.media_id, [], old.created_at)
+    assert len(db.get_manifest(MEDIA.media_id).overrides) == 2
 
 
 def test_an_adjusted_cut_does_not_leave_newly_found_footage_in(setup) -> None:
@@ -238,7 +239,7 @@ def test_first_edit_of_an_older_clean_copy_counts_as_a_change(setup) -> None:
     media = MEDIA.model_copy(update={"clean_output_path": "/clean/Film.mkv"})
     db.save_manifest(FilterManifest(media=media, audio_hits=[_hit("a", 10), _hit("b", 50)]))
     keep = UserOverride(target_id="a", target_type="audio", force_action="keep")
-    saved = db.update_overrides(MEDIA.media_id, [keep])
+    saved = db.update_overrides(MEDIA.media_id, [keep], db.get_manifest(MEDIA.media_id).created_at)
     assert count_changes(saved.published, compile_render_plan(saved, FilterProfile())) == 1
 
 

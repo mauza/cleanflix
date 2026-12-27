@@ -94,6 +94,7 @@ export interface Manifest {
   audio_hits: AudioHit[];
   visual_intervals: VisualInterval[];
   overrides: UserOverride[];
+  created_at: string;
   visual_scan_skipped: boolean;
   warnings: string[];
   published: RenderPlan | null;

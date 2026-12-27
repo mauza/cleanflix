@@ -78,12 +78,13 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
   const { scenes, cleared, hits } = useMemo(() => review(film, overrides), [film, overrides]);
 
   function save(changes: UserOverride[]) {
+    if (!manifest) return;
     const ids = new Set(changes.map((c) => c.target_id));
     const next = [...overrides.filter((o) => !ids.has(o.target_id)), ...changes];
     setEdits(next);
     saves.current.waiting += 1;
     saves.current.chain = saves.current.chain
-      .then(() => api.saveOverrides(mediaId, next))
+      .then(() => api.saveOverrides(mediaId, manifest.created_at, next))
       .then(
         () => {
           saves.current.waiting -= 1;

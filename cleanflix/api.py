@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,7 @@ class ImportMcfRequest(BaseModel):
 
 class OverridesPayload(BaseModel):
     overrides: list[UserOverride] = Field(default_factory=list)
+    scanned_at: datetime
 
 
 class SinglePageApp(StaticFiles):
@@ -387,7 +389,7 @@ def create_app(
             try:
                 clean_key = plex.clean_copies(media.kind).get(compute_clean_output_path(media, cfg))
                 server_id = plex.server_id()
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
                 log.warning("Plex cannot say whether %s has a clean copy: %s", media_id, exc)
         plan = compile_render_plan(manifest, db.profile_or_default(profile_id)) if manifest else None
         clips = cfg.clips_dir / hashlib.sha1(media_id.encode("utf-8")).hexdigest()[:16]
@@ -523,7 +525,7 @@ def create_app(
     @app.put("/api/manifests/{media_id:path}/overrides")
     def save_overrides(media_id: str, payload: OverridesPayload, _owner=Depends(require_owner)):
         try:
-            return db.update_overrides(media_id, payload.overrides)
+            return db.update_overrides(media_id, payload.overrides, payload.scanned_at)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

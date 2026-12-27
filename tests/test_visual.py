@@ -195,7 +195,7 @@ def test_a_moment_the_vision_model_cannot_judge_is_taken_out(monkeypatch) -> Non
     frames = [(float(t), Path("f.jpg")) for t in range(600)]
     (hit,) = visual.sweep_scenes_with_vlm(frames, Settings(visual_sample_fps=1.0))
     assert hit.start_sec <= 42.0 < hit.end_sec and hit.end_sec - hit.start_sec <= 16.0
-    assert hit.category == VisualCategory.EXPLICIT_NUDITY and "to be safe" in hit.description
+    assert hit.category == VisualCategory.SEX_EXPLICIT and "to be safe" in hit.description
 
 
 def test_a_vision_model_that_never_answers_usefully_fails_the_scan(monkeypatch) -> None:

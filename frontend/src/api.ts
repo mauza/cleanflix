@@ -75,10 +75,10 @@ export const api = {
   episodes: (showKey: string) => req<Library>(`/api/library/shows/${seg(showKey)}/episodes`),
   film: (mediaId: string, profileId: string) =>
     req<FilmDetails>(`/api/media/${seg(mediaId)}?profile_id=${seg(profileId)}`),
-  saveOverrides: (mediaId: string, overrides: UserOverride[]) =>
+  saveOverrides: (mediaId: string, scannedAt: string, overrides: UserOverride[]) =>
     req<Manifest>(`/api/manifests/${seg(mediaId)}/overrides`, {
       method: "PUT",
-      body: JSON.stringify({ overrides }),
+      body: JSON.stringify({ overrides, scanned_at: scannedAt }),
     }),
   editList: (mediaId: string) => req<unknown>(`/api/manifests/${seg(mediaId)}/export-mcf`),
   scanCollection: (profileId: string) =>

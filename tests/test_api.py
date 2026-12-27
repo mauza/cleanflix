@@ -131,7 +131,10 @@ def test_health_profiles_manifests_overrides_and_webhooks(tmp_path: Path) -> Non
     # Override visual scene to KEEP -> plan skips drop to 0
     r = client.put(
         "/api/manifests/plex:ep99/overrides",
-        json={"overrides": [{"target_id": "v1", "target_type": "visual", "force_action": "keep"}]},
+        json={
+            "overrides": [{"target_id": "v1", "target_type": "visual", "force_action": "keep"}],
+            "scanned_at": client.get("/api/manifests/plex:ep99").json()["created_at"],
+        },
     )
     assert r.status_code == 200
     plan2 = client.get("/api/manifests/plex:ep99/plan").json()
@@ -305,6 +308,7 @@ def test_film_page_counts_changes_that_are_not_in_plex_yet(tmp_path: Path) -> No
     db.mark_clean_output("file:abc", "/clean/Film.mkv", compile_render_plan(manifest, FilterProfile()))
     assert client.get("/api/media/file:abc").json()["pending_changes"] == 0
     keep = {"overrides": [{"target_id": "a1", "target_type": "audio", "force_action": "keep"}]}
+    keep["scanned_at"] = film["manifest"]["created_at"]
     assert client.put("/api/manifests/file:abc/overrides", json=keep).status_code == 200
     assert client.get("/api/media/file:abc").json()["pending_changes"] == 1
 

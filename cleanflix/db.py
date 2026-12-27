@@ -57,7 +57,7 @@ def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
             continue
         seen = old.visual_intervals[was]
         ov = decided[seen.id]
-        if ov.force_action == "keep" and overlap <= 0.5 * (v.end_sec - v.start_sec):
+        if ov.force_action == "keep" and overlap < 0.5 * (v.end_sec - v.start_sec):
             continue
         # An adjusted edge does not hold when the scene now reaches past what the user saw
         moved = {"start_sec": v.start_sec < seen.start_sec - 1.0, "end_sec": v.end_sec > seen.end_sec + 1.0}
@@ -283,13 +283,14 @@ class CleanFlixDB:
             rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
-    def update_overrides(self, media_id: str, overrides: list[UserOverride]) -> FilterManifest:
+    def update_overrides(
+        self, media_id: str, overrides: list[UserOverride], scanned_at: datetime
+    ) -> FilterManifest:
+        """Save the user's decisions on the scan made at scanned_at; they do not fit a later one."""
         manifest = self.get_manifest(media_id)
         if manifest is None:
             raise KeyError(f"Manifest not found: {media_id}")
-        known = {x.id for x in [*manifest.audio_hits, *manifest.visual_intervals]}
-        known |= {ov.target_id for ov in manifest.overrides}
-        if any(ov.target_id not in known for ov in overrides):
+        if manifest.created_at != scanned_at:
             raise ValueError("This was checked again in the meantime. Look at the new list and try again.")
         if manifest.published is None and manifest.media.clean_output_path:
             # A copy from before this was recorded: what the rules gave until now is the best guess of it

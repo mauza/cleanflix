@@ -575,12 +575,13 @@ def sweep_scenes_with_vlm(
                 unseen += 1
                 if unseen > MAX_UNSEEN_WINDOWS:
                     raise VisionUnavailable("the vision model gives no usable answers")
-                verdict = VisualCategory.EXPLICIT_NUDITY, 1.0, UNSEEN_TEXT
+                verdict = VisualCategory.SEX_EXPLICIT, 1.0, UNSEEN_TEXT  # The last one any rules let through
             if not _flagged(verdict):
                 continue
             cat, conf, desc = verdict
             start, end = window[0][0], window[-1][0] + frame_step
-            prev = hits[-1] if hits else None
+            # An unseen window stays on its own, so its reason shows
+            prev = hits[-1] if hits and UNSEEN_TEXT not in (hits[-1].description, desc) else None
             if prev and _same_scene(prev.category, cat) and start - prev.end_sec <= FINE_WINDOW_SEC + 1e-6:
                 prev.end_sec = end
                 prev.confidence = max(prev.confidence, conf)

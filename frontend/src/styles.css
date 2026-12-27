@@ -236,7 +236,7 @@ mark { background: var(--mute-soft); color: var(--mute); padding: 0 3px; border-
 .preset[aria-pressed="true"] strong { color: var(--clean); }
 .word-lists { display: grid !important; grid-template-columns: 1fr 1fr; gap: 32px !important; }
 .word-lists > div { display: flex; flex-direction: column; gap: 10px; }
-.word-lists .muted { max-width: 48ch; }
+.word-lists .muted { max-width: 48ch; min-height: 3em; }
 .add-word { display: flex; gap: 8px; }
 .add-word input { flex: 1; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }

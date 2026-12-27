@@ -75,13 +75,17 @@ export function maskWord(text: string): string {
   return text.replace(/[\p{L}\p{N}]{3,}/gu, (w) => w[0] + "*".repeat(w.length - 2) + w[w.length - 1]);
 }
 
+/** Matches the terms as whole words ("ass" leaves "class" alone), also when a phrase runs over a line break. */
+function whole(terms: string[]): string {
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
+  return `(?<!\\p{L})(?:${escaped.join("|")})(?!\\p{L})`;
+}
+
 /** Masks every swear that was found in the film, wherever it stands in a text. */
 export function masker(all: AudioHit[]): (text: string) => string {
-  const terms = [...new Set(all.flatMap((h) => [h.matched_term, h.word]))]
-    .sort((a, b) => b.length - a.length)
-    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  // Whole words, so that "ass" leaves "class" alone; the strongest two in any compound
-  const swears = new RegExp(`(?<!\\p{L})(?:${terms.join("|")})(?!\\p{L})|\\p{L}*(?:fuck|shit)\\p{L}*`, "giu");
+  const terms = [...new Set(all.flatMap((h) => [h.matched_term, h.word]))].sort((a, b) => b.length - a.length);
+  // The strongest two in any compound
+  const swears = new RegExp(`${whole(terms)}|\\p{L}*(?:fuck|shit)\\p{L}*`, "giu");
   return (text) => (terms.length ? text.replace(swears, maskWord) : text);
 }
 
@@ -89,14 +93,13 @@ export function masker(all: AudioHit[]): (text: string) => string {
 export function maskedLine(hit: AudioHit, mask: (text: string) => string) {
   const text = hit.context_text;
   // The context is centred on the hit, so with repeats the middle occurrence is the one meant
-  const spots: number[] = [];
-  for (let i = text.indexOf(hit.word); i >= 0; i = text.indexOf(hit.word, i + 1)) spots.push(i);
+  const spots = [...text.matchAll(new RegExp(whole([hit.word]), "giu"))];
   if (!spots.length) return { before: mask(text), word: text ? "" : maskWord(hit.word), after: "" };
   const middle = (text.length - hit.word.length) / 2;
-  const at = spots.reduce((best, i) => (Math.abs(i - middle) < Math.abs(best - middle) ? i : best));
+  const spot = spots.reduce((best, s) => (Math.abs(s.index - middle) < Math.abs(best.index - middle) ? s : best));
   return {
-    before: mask(text.slice(0, at)),
-    word: maskWord(hit.word),
-    after: mask(text.slice(at + hit.word.length)),
+    before: mask(text.slice(0, spot.index)),
+    word: maskWord(spot[0]),
+    after: mask(text.slice(spot.index + spot[0].length)),
   };
 }
