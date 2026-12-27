@@ -7,6 +7,7 @@ from cleanflix.detect.audio import SrtCue
 from cleanflix.mcf import export_mcf, import_mcf_entries
 from cleanflix.media_io import compute_clean_output_path, media_item_from_path
 from cleanflix.models import (
+    AudioAction,
     AudioHit,
     FilterManifest,
     FilterProfile,
@@ -207,6 +208,20 @@ def test_subtitle_scrub_and_resync() -> None:
         kept=[hit(3.0, "fuck", ProfanityCategory.F_WORD)],
     )
     assert [c.text for c in out] == ["D***, what the fuck?", "Damn, what the f***?"]
+
+    # Phrases too; and a word that is cut with its scene was not kept, though its line starts before the cut
+    cues = [
+        SrtCue(start_sec=2.0, end_sec=4.0, text="Oh, my God! Damn."),
+        SrtCue(start_sec=9.0, end_sec=12.0, text="Come here, fuck yes"),
+    ]
+    out = transform_subtitles(
+        cues,
+        skips,
+        FilterProfile(audio_rules={ProfanityCategory.F_WORD: AudioAction.MUTE_VOCAL}),
+        muted=[hit(2.1, "oh my god", ProfanityCategory.BLASPHEMY)],
+        kept=[hit(11.5, "fuck", ProfanityCategory.F_WORD)],
+    )
+    assert [c.text for c in out] == ["O*********! Damn.", "Come here, f*** yes"]
 
 
 def test_mcf_roundtrip_and_offset() -> None:

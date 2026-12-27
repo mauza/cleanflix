@@ -52,11 +52,15 @@ def transform_subtitles(
         custom_allow_words=profile.custom_allow_words,
     )
 
-    def words(hits: Sequence[AudioHit], cue: SrtCue) -> set[str]:
+    # Words that go with a scene were not kept, and their subtitle can stick out of the cut
+    kept = [h for h in kept if not any(h.start_sec < s.end_sec and h.end_sec > s.start_sec for s in skips)]
+
+    def terms(hits: Sequence[AudioHit], cue: SrtCue) -> set[str]:
         near = [
             h for h in hits if h.end_sec > cue.start_sec - SYNC_SEC and h.start_sec < cue.end_sec + SYNC_SEC
         ]
-        return {normalize_token(w) for h in near for w in (h.word, h.matched_term)} - {""}
+        said = (t.split() for h in near for t in (h.word, h.matched_term))
+        return {" ".join(filter(None, map(normalize_token, words))) for words in said} - {""}
 
     out: list[SrtCue] = []
     for cue in cues:
@@ -67,7 +71,7 @@ def transform_subtitles(
             continue
         text = cue.text
         if profile.scrub_subtitles:
-            text = matcher.scrub_text(text, active_cats, also=words(muted, cue), never=words(kept, cue))
+            text = matcher.scrub_text(text, active_cats, also=terms(muted, cue), never=terms(kept, cue))
         out.append(SrtCue(start_sec=round(new_start, 3), end_sec=round(new_end, 3), text=text))
     return out
 

@@ -222,6 +222,17 @@ def test_keeping_a_scene_covers_every_detection_of_it_but_not_new_footage(setup)
         db.update_overrides(MEDIA.media_id, keep)
 
 
+def test_an_adjusted_cut_does_not_leave_newly_found_footage_in(setup) -> None:
+    db, _, _ = setup
+    cut = UserOverride(
+        target_id="a", target_type="visual", force_action="filter", start_sec=102.0, end_sec=131.0
+    )
+    db.save_manifest(FilterManifest(media=MEDIA, visual_intervals=[_scene("a", 100, 130)], overrides=[cut]))
+    saved = db.save_new_scan(FilterManifest(media=MEDIA, visual_intervals=[_scene("n", 100.5, 190)]))
+    (skip,) = compile_render_plan(saved, FilterProfile()).skip_intervals
+    assert skip.start_sec == 102.0 and skip.end_sec >= 190
+
+
 def test_first_edit_of_an_older_clean_copy_counts_as_a_change(setup) -> None:
     db, _, _ = setup
     media = MEDIA.model_copy(update={"clean_output_path": "/clean/Film.mkv"})

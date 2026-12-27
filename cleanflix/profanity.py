@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from cleanflix.models import ProfanityCategory
@@ -336,18 +336,21 @@ class ProfanityMatcher:
     ) -> str:
         """Replace matched profanity in subtitle text with masked characters (e.g. f***).
 
-        also/never: normalized words to mask or leave in this text whatever their category.
+        also/never: normalized words or phrases to mask or leave in this text whatever their category.
         """
         if not text:
             return text
 
-        terms: list[str] = [re.escape(word) for word in also]
+        def phrase(parts: Iterable[str]) -> str:
+            return r"[\s,.!?;:\-]+".join(re.escape(p) for p in parts)
+
+        terms: list[str] = [phrase(term.split()) for term in also]
         for term, cat in self.single_terms.items():
             if cat in active_categories:
                 terms.append(re.escape(term))
         for parts, cat in self.phrase_terms.items():
             if cat in active_categories:
-                terms.append(r"[\s,.!?;:\-]+".join(re.escape(p) for p in parts))
+                terms.append(phrase(parts))
         for stem, cat in STEM_TERMS.items():
             if cat in active_categories and stem not in self.allow:
                 terms.append(rf"\w*{stem}\w*")
@@ -358,6 +361,8 @@ class ProfanityMatcher:
         # Match longest first so multi-word phrases win over inner tokens
         terms.sort(key=len, reverse=True)
         pattern = re.compile(r"\b(" + "|".join(terms) + r")\b", re.IGNORECASE)
+
+        also, never = ({term.replace(" ", "") for term in given} for given in (also, never))
 
         def _mask(m: re.Match[str]) -> str:
             raw = m.group(0)

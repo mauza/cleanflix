@@ -47,16 +47,24 @@ def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
     for v in new.visual_intervals:
         overlap, was = max(
             (
-                (min(v.end_sec, s.end_sec) - max(v.start_sec, s.start_sec), s.id)
-                for s in old.visual_intervals
+                (min(v.end_sec, s.end_sec) - max(v.start_sec, s.start_sec), i)
+                for i, s in enumerate(old.visual_intervals)
                 if s.id in decided
             ),
-            default=(0.0, ""),
+            default=(0.0, 0),
         )
-        keeps = overlap > 0 and decided[was].force_action == "keep"
-        if overlap > (0.5 * (v.end_sec - v.start_sec) if keeps else 0.0):
-            scenes.append(decided[was].model_copy(update={"target_id": v.id}))
-            targets[was] = v.id
+        if overlap <= 0:
+            continue
+        seen = old.visual_intervals[was]
+        ov = decided[seen.id]
+        if ov.force_action == "keep" and overlap <= 0.5 * (v.end_sec - v.start_sec):
+            continue
+        # An adjusted edge does not hold when the scene now reaches past what the user saw
+        moved = {"start_sec": v.start_sec < seen.start_sec - 1.0, "end_sec": v.end_sec > seen.end_sec + 1.0}
+        scenes.append(
+            ov.model_copy(update={"target_id": v.id} | {edge: None for edge in moved if moved[edge]})
+        )
+        targets[seen.id] = v.id
     # Something the user asked to filter stays filtered even if the new scan no longer finds it
     forced = {ov.target_id for ov in old.overrides if ov.force_action == "filter"} - targets.keys()
     new.audio_hits += [h for h in old.audio_hits if h.id in forced]
