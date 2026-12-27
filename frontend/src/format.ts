@@ -91,7 +91,7 @@ export function maskedLine(hit: AudioHit, mask: (text: string) => string) {
   // The context is centred on the hit, so with repeats the middle occurrence is the one meant
   const spots: number[] = [];
   for (let i = text.indexOf(hit.word); i >= 0; i = text.indexOf(hit.word, i + 1)) spots.push(i);
-  if (!spots.length) return { before: mask(text), word: "", after: "" };
+  if (!spots.length) return { before: mask(text), word: text ? "" : maskWord(hit.word), after: "" };
   const middle = (text.length - hit.word.length) / 2;
   const at = spots.reduce((best, i) => (Math.abs(i - middle) < Math.abs(best - middle) ? i : best));
   return {

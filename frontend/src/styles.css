@@ -121,7 +121,7 @@ dialog[open] { animation: rise 200ms var(--ease); }
 .problem { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; padding: 14px 16px; border-radius: var(--radius); background: var(--mute-soft); }
 .problem > svg { flex: none; margin-top: 2px; color: var(--mute); }
 .problem > div { flex: 1 1 220px; min-width: 0; }
-.problem summary { min-height: 44px; font-weight: 550; text-decoration: underline; text-underline-offset: 3px; }
+.problem summary { min-height: 44px; font-weight: 550; }
 .problem code { display: block; font-family: inherit; font-size: 0.875rem; overflow-wrap: anywhere; }
 .empty { padding: 48px 16px; text-align: center; color: var(--muted); }
 .empty strong { color: var(--text); font-size: 1.125rem; }
@@ -214,14 +214,13 @@ a.title:hover, a.row-main:hover .title { text-decoration: underline; text-underl
 .trim { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 28px; font-weight: 550; }
 .trim > span { display: inline-flex; align-items: center; gap: 4px; }
 .trim output { min-width: 4.5em; text-align: center; font-variant-numeric: tabular-nums; }
-summary { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; list-style: none; font-weight: 600; }
+summary, .disclosure { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; list-style: none; font-weight: 600; text-align: left; }
 summary::-webkit-details-marker { display: none; }
-summary > svg { flex: none; color: var(--muted); transform: rotate(-90deg); transition: transform 150ms; }
-details[open] > summary > svg { transform: none; }
-.word-group { position: relative; }
-.word-group > details > summary { min-height: 64px; padding-right: 210px; }
-.word-group > .segmented, .word-group > .muted { position: absolute; right: 0; top: 11px; }
-.word-group details > ul { margin: 0 0 12px 28px; }
+summary > svg, .disclosure > svg { flex: none; color: var(--muted); transform: rotate(-90deg); transition: transform 150ms; }
+details[open] > summary > svg, [aria-expanded="true"] > svg { transform: none; }
+.word-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; }
+.word-group > .disclosure { flex: 1; min-height: 64px; padding: 0; border: 0; background: none; }
+.word-group > ul { flex-basis: 100%; margin: 0 0 12px 28px; }
 .word { display: flex; align-items: center; gap: 14px; padding: 6px 0; min-height: 52px; }
 .word .num { min-width: 4em; }
 mark { background: var(--mute-soft); color: var(--mute); padding: 0 3px; border-radius: 4px; font-weight: 650; }
@@ -238,7 +237,7 @@ mark { background: var(--mute-soft); color: var(--mute); padding: 0 3px; border-
 .word-lists { display: grid !important; grid-template-columns: 1fr 1fr; gap: 32px !important; }
 .word-lists > div { display: flex; flex-direction: column; gap: 10px; }
 .word-lists .muted { max-width: 48ch; }
-.add-word { display: flex; gap: 8px; margin-top: auto; }
+.add-word { display: flex; gap: 8px; }
 .add-word input { flex: 1; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chips li { display: flex; align-items: center; padding-left: 14px; border-radius: 22px; background: var(--sunken); font-weight: 550; }
@@ -275,10 +274,8 @@ mark { background: var(--mute-soft); color: var(--mute); padding: 0 3px; border-
   .scene > img, .no-still { width: 112px; }
   .scene .row-actions { flex: 1 0 100%; flex-direction: row; justify-content: space-between; }
   .trim { justify-content: space-between; }
-  .word-group > details > summary { min-height: 60px; padding: 8px 0 52px; align-items: flex-start; }
-  .word-group > details > summary > svg { margin-top: 3px; }
-  .word-group > .segmented, .word-group > .muted { top: 58px; right: auto; left: 28px; }
-  .word-group details > ul { margin-left: 28px; }
+  .word-group > .disclosure { flex-basis: 100%; min-height: 52px; }
+  .word-group > .segmented, .word-group > .muted { margin: 0 0 8px 28px; }
   .word { flex-wrap: wrap; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
   .word .row-main { flex-basis: calc(100% - 5em); }
   .word .row-actions { flex: 1 0 100%; justify-content: flex-start; }

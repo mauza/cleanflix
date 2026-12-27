@@ -361,7 +361,7 @@ def create_app(
         if not plex.configured:
             return {"configured": False, "items": []}
         items = library_items(plex, plex.list_movies(search=search), MediaKind.MOVIE)
-        return {"configured": True, "items": items, "plex_server_id": plex.server_id()}
+        return {"configured": True, "items": items}
 
     @app.get("/api/media/{media_id:path}")
     def get_media(
@@ -425,7 +425,7 @@ def create_app(
         if not plex.configured:
             raise HTTPException(status_code=400, detail="Plex is not configured")
         episodes = library_items(plex, plex.list_show_episodes(show_key), MediaKind.EPISODE)
-        return {"items": episodes, "plex_server_id": plex.server_id()}
+        return {"items": episodes}
 
     @app.post("/api/library/scan-collection")
     def scan_collection(

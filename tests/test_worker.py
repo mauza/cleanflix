@@ -140,7 +140,10 @@ def test_cancelling_a_running_job_stops_it_and_stays_cancelled(setup, monkeypatc
     def detect(media, settings, *, progress_cb, **kwargs):
         progress_cb(0.1, "Reading the picture")
         assert db.cancel_job("j1")
-        progress_cb(0.2, "Reading the picture")
+        try:
+            progress_cb(0.2, "Reading the picture")
+        except Exception:  # As the speech engines do before trying the next one
+            pass
         pytest.fail("kept working after the cancel")
 
     monkeypatch.setattr(worker_module, "run_detection", detect)

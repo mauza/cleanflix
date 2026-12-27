@@ -120,6 +120,9 @@ def render_clean_audio(
     audio = pick_primary_audio_stream(probe)
     source = ["ffmpeg", "-y", "-v", "error", "-threads", str(cpu_budget()), "-i", str(video_path)]
     source += ["-map", f"0:{audio.index}"]
+    if clips_dir is not None:  # Words kept this time must not play their old muted version
+        for old in clips_dir.glob("*.after.mp3"):
+            old.unlink()
 
     if not mute_windows:
         # No mutes: extract untouched stream copy for fast remuxing

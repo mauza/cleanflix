@@ -507,47 +507,60 @@ function WordGroups(props: {
   const sorted = [...groups].sort((a, b) => b[1].length - a[1].length);
   return (
     <ul className="rows">
-      {sorted.map(([term, hits]) => {
-        const open = hits.filter((h) => h.state !== "in-scene");
-        const muted = open.filter((h) => h.state === "filter").length;
-        const word = props.spelled ? term : maskWord(term);
-        return (
-          <li key={term} className="word-group">
-            <details>
-              <summary>
-                <ChevronDown aria-hidden="true" size={18} />
-                <span className="row-main">
-                  <span className="title">{word}</span>
-                  <span className="muted">
-                    {WORD_LABELS[hits[0].category].label} · {count(hits.length, "time")}
-                    {muted > 0 && muted < open.length && ` · ${muted} muted, ${open.length - muted} kept`}
-                  </span>
-                </span>
-              </summary>
-              <ul>
-                {hits.map((h) => (
-                  <WordRow key={h.id} hit={h} {...props} />
-                ))}
-              </ul>
-            </details>
-            {open.length > 0 ? (
-              <Segmented
-                small
-                label={`Every “${word}”`}
-                value={muted === open.length ? "filter" : muted ? null : "keep"}
-                onChange={(a) => props.onChange(open, a)}
-                options={[
-                  { value: "filter", label: open.length > 1 ? "Mute all" : "Mute", tone: "mute" },
-                  { value: "keep", label: open.length > 1 ? "Keep all" : "Keep" },
-                ]}
-              />
-            ) : (
-              <span className="muted">Removed with the scene</span>
-            )}
-          </li>
-        );
-      })}
+      {sorted.map(([term, hits]) => (
+        <WordGroup key={term} {...props} term={term} hits={hits} />
+      ))}
     </ul>
+  );
+}
+
+function WordGroup(props: {
+  term: string;
+  hits: (AudioHit & { state: State })[];
+  mask: (text: string) => string;
+  spelled: boolean;
+  afterClips: Record<string, string>;
+  onChange: (hits: AudioHit[], action: Action) => void;
+}) {
+  const { term, hits } = props;
+  const [expanded, setExpanded] = useState(false);
+  const open = hits.filter((h) => h.state !== "in-scene");
+  const muted = open.filter((h) => h.state === "filter").length;
+  const word = props.spelled ? term : maskWord(term);
+  return (
+    <li className="word-group">
+      <button className="disclosure" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <ChevronDown aria-hidden="true" size={18} />
+        <span className="row-main">
+          <span className="title">{word}</span>
+          <span className="muted">
+            {WORD_LABELS[hits[0].category].label} · {count(hits.length, "time")}
+            {muted > 0 && muted < open.length && ` · ${muted} muted, ${open.length - muted} kept`}
+          </span>
+        </span>
+      </button>
+      {open.length > 0 ? (
+        <Segmented
+          small
+          label={`Every “${word}”`}
+          value={muted === open.length ? "filter" : muted ? null : "keep"}
+          onChange={(a) => props.onChange(open, a)}
+          options={[
+            { value: "filter", label: open.length > 1 ? "Mute all" : "Mute", tone: "mute" },
+            { value: "keep", label: open.length > 1 ? "Keep all" : "Keep" },
+          ]}
+        />
+      ) : (
+        <span className="muted">Removed with the scene</span>
+      )}
+      {expanded && (
+        <ul>
+          {hits.map((h) => (
+            <WordRow key={h.id} hit={h} {...props} />
+          ))}
+        </ul>
+      )}
+    </li>
   );
 }
 

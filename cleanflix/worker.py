@@ -28,7 +28,7 @@ FAILURE_TEXT = {
 }
 
 
-class JobCancelled(Exception):
+class JobCancelled(BaseException):  # Not an error: fallbacks must not catch it and carry on
     """The user cancelled the running job."""
 
 

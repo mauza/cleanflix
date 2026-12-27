@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -261,7 +262,12 @@ def test_render_zero_edits_aac_5_1_remux_uses_mka(tmp_path: Path) -> None:
             duration_sec=4.0,
         )
     )
+    clips = settings.clips_dir / hashlib.sha1(b"file:aac51").hexdigest()[:16]
+    clips.mkdir(parents=True)
+    (clips / "aud-1.after.mp3").touch()  # From an earlier render, before the word was set to Keep
+    (clips / "aud-1.mp3").touch()
     final_path, plan, _ = run_render(manifest, FilterProfile(), settings, output_path=out)
+    assert [f.name for f in clips.iterdir()] == ["aud-1.mp3"]
     assert Path(final_path).exists()
     assert plan.total_muted_count == 0
     assert len(plan.skip_intervals) == 0

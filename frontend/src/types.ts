@@ -51,7 +51,6 @@ export interface LibraryItem {
 export interface Library {
   configured: boolean;
   items: LibraryItem[];
-  plex_server_id?: string;
 }
 
 export interface Show {

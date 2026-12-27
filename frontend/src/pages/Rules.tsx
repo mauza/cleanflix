@@ -1,4 +1,4 @@
-import { Plus, X } from "lucide-react";
+import { ChevronDown, Plus, X } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { api } from "../api";
 import { SCENE_LABELS, WORD_LABELS } from "../format";
@@ -271,7 +271,10 @@ export function Rules() {
       </section>
 
       <details className="more">
-        <summary>Fine tuning</summary>
+        <summary>
+          <ChevronDown aria-hidden="true" size={18} />
+          Fine tuning
+        </summary>
         <div className="numbers">
           <NumberField label="Mute starts early by" unit="ms" value={p.mute_pad_before_ms} max={1000} step={10} onChange={(v) => change({ mute_pad_before_ms: v })} />
           <NumberField label="Mute ends late by" unit="ms" value={p.mute_pad_after_ms} max={1000} step={10} onChange={(v) => change({ mute_pad_after_ms: v })} />

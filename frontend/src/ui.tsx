@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Film } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Film } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { posterUrl } from "./api";
 import { STAGES, about, isRunning, stageOf } from "./format";
@@ -136,7 +136,10 @@ export function Failure({ job, action }: { job: Job; action?: ReactNode }) {
     <Problem title={job.stage_message || "This did not finish."} action={action}>
       {job.error && (
         <details>
-          <summary>Technical details</summary>
+          <summary>
+            <ChevronDown aria-hidden="true" size={18} />
+            Technical details
+          </summary>
           <code>{job.error}</code>
         </details>
       )}

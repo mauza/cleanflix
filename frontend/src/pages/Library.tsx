@@ -185,7 +185,9 @@ export function Library() {
             ? "Try fewer words, or the other tab."
             : filter === "ready"
               ? "Films appear here once their clean copy is in Plex."
-              : "Films appear here when they have been checked and still need a clean copy."}
+              : filter === "checked"
+                ? "Films appear here when they have been checked and still need a clean copy."
+                : "Plex has nothing in this library."}
         </Empty>
       )}
 
