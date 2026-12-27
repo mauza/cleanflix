@@ -183,9 +183,9 @@ export function Library() {
         <Empty title={search ? `Nothing matches “${search}”` : "Nothing here yet"}>
           {search
             ? "Try fewer words, or the other tab."
-            : filter === "ready"
+            : tab === "movies" && filter === "ready"
               ? "Films appear here once their clean copy is in Plex."
-              : filter === "checked"
+              : tab === "movies" && filter === "checked"
                 ? "Films appear here when they have been checked and still need a clean copy."
                 : "Plex has nothing in this library."}
         </Empty>
