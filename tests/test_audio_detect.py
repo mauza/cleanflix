@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -310,6 +311,15 @@ def test_whisper_redecodes_chunks_cohere_did_not_transcribe_as_english(monkeypat
     words, version = audio.transcribe_words(tmp_path / "x.wav", Settings())
     assert [w.word for w in words] == ["Shit.", "I", "built"]
     assert version == "cohere"
+
+
+def test_speech_wav_reads_back_what_ffmpeg_wrote(tmp_path: Path) -> None:
+    wav = tmp_path / "speech.wav"
+    tone = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2"]
+    subprocess.run(["ffmpeg", "-v", "error", *tone, "-c:a", "pcm_s16le", str(wav)], check=True)
+    samples = audio.read_speech_wav(wav)
+    assert samples.dtype == "float32" and len(samples) == 32000
+    assert 0.1 < abs(samples).max() <= 1.0
 
 
 def test_whisper_redecodes_each_window_as_its_own_slice(monkeypatch, tmp_path: Path) -> None:

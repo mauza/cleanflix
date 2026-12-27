@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 import sys
@@ -15,6 +16,8 @@ from cleanflix.media_io import compute_clean_output_path, ffprobe_media, media_i
 from cleanflix.models import FilterManifest, FilterProfile, MediaKind
 from cleanflix.render.pipeline import run_render
 from cleanflix.render.plan import compile_render_plan
+
+PR_SET_THP_DISABLE = 41  # linux/prctl.h
 
 
 def _progress_printer(frac: float, msg: str) -> None:
@@ -155,6 +158,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.platform == "linux":
+        # On a nearly full machine every huge page numpy or x264 asks for stalls while the kernel makes room:
+        # a two-second encode took 11 s instead of 0.2. Programs started from here inherit this.
+        ctypes.CDLL(None).prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="cleanflix", description="CleanFlix VidAngel-style filter for Plex")
     sub = parser.add_subparsers(dest="cmd", required=True)

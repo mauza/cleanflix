@@ -5,6 +5,11 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
+# The package list without the release number, so a release does not count as new packages
+FROM python:3.12-slim AS packages
+COPY pyproject.toml uv.lock /app/
+RUN sed -i '/^name = "cleanflix"$/{n;s/.*/version = "0"/}' /app/pyproject.toml /app/uv.lock
+
 FROM python:3.12-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
@@ -17,9 +22,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md ./
 # Gigabytes of packages in a layer of their own, so a code change does not build and pull them again
+COPY --from=packages /app/ ./
 RUN uv sync --frozen --no-dev --extra ml --no-install-project
+COPY pyproject.toml uv.lock README.md ./
 COPY cleanflix/ ./cleanflix/
 COPY --from=frontend /ui/dist ./frontend/dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

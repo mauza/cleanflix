@@ -9,11 +9,13 @@ import os
 import re
 import subprocess
 import uuid
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import httpx
+import numpy as np
 
 from cleanflix.config import Settings, cpu_budget
 from cleanflix.gpu_guard import select_inference_device
@@ -112,6 +114,12 @@ def extract_speech_wav(video_path: Path, probe: MediaProbe, out_wav: Path) -> Pa
     return out_wav
 
 
+def read_speech_wav(path: Path) -> np.ndarray:
+    """Samples of extract_speech_wav's file. faster-whisper's decode_audio takes over a minute for a film."""
+    with wave.open(str(path), "rb") as wav:
+        return np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+
+
 def extract_subtitle_cues(video_path: Path, probe: MediaProbe, work_dir: Path) -> list[SrtCue]:
     """Read matching sidecar .srt or extract embedded text subtitle track."""
     sidecar = find_local_sidecar_srt(video_path)
@@ -196,12 +204,10 @@ def transcribe_words_whisper(
                 cpu_threads=cpu_budget(),
             )
             if clip_windows:
-                from faster_whisper.audio import decode_audio
-
                 # Each window as its own slice: clip_timestamps over the file builds features for the whole
                 # film, which with torch loaded overran the pod's 8 GiB
                 sr = 16000
-                audio = decode_audio(str(wav_path), sampling_rate=sr)
+                audio = read_speech_wav(wav_path)
                 total_dur = max(1.0, len(audio) / sr)
                 runs = [
                     (s, audio[round(s * sr) : round(e * sr)], {"vad_filter": False}) for s, e in clip_windows
@@ -338,11 +344,10 @@ def transcribe_words_cohere(
     if select_inference_device(settings, required_mib=vram_mib) != "cuda":
         raise RuntimeError(f"needs {vram_mib} MiB free VRAM")
     import torch
-    from faster_whisper.audio import decode_audio
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     sr = 16000
-    audio = decode_audio(str(wav_path), sampling_rate=sr)
+    audio = read_speech_wav(wav_path)
     windows = _split_windows(clip_windows) if clip_windows else _speech_chunks(audio, sr)
     if progress_cb:
         progress_cb(0.05, f"Loading {settings.stt_model}")

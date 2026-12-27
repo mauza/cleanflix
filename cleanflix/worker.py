@@ -129,7 +129,7 @@ class CleanFlixWorker:
             nonlocal stage
             if new != stage:
                 stage = new
-                update(stage=new, status=status, progress=progress)
+                update(stage=new, status=status, progress=progress, stage_message="")
 
         full = job.job_type == JobType.FULL
         source_dir = self._source_dir(job.media_id)

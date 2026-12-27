@@ -397,6 +397,7 @@ def publish_clean_file(
             "rsync",
             "-av",
             "-s",
+            "--whole-file",  # Comparing with the copy it replaces takes twice as long as sending
             "--partial",
             "--delay-updates",
             "-e",
