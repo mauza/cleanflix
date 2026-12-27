@@ -241,13 +241,13 @@ def test_poster_proxy_rejects_unsafe_paths(tmp_path: Path) -> None:
 
 
 def test_system_status_authenticates_to_vlm_gateway(tmp_path: Path, monkeypatch) -> None:
-    """The VLM may sit behind an authenticated gateway (LiteLLM): probe /models with the key."""
+    """The VLM may sit behind an authenticated gateway (LiteLLM), whose model list proves nothing."""
     seen: dict = {}
 
     class _Resp:
         status_code = 200
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None):
         seen.update(url=url, headers=headers or {})
         return (
             _Resp()
@@ -255,7 +255,7 @@ def test_system_status_authenticates_to_vlm_gateway(tmp_path: Path, monkeypatch)
             else type("R", (), {"status_code": 401})()
         )
 
-    monkeypatch.setattr("cleanflix.api.httpx.get", fake_get)
+    monkeypatch.setattr("cleanflix.detect.visual.httpx.post", fake_post)
     settings = Settings(
         data_dir=tmp_path / "data",
         work_dir=tmp_path / "work",
@@ -269,7 +269,7 @@ def test_system_status_authenticates_to_vlm_gateway(tmp_path: Path, monkeypatch)
     )
     client = TestClient(create_app(settings=settings, start_worker=False))
     vlm = client.get("/api/system/status").json()["vlm"]
-    assert seen["url"] == "http://gateway.test/v1/models"
+    assert seen["url"] == "http://gateway.test/v1/chat/completions"
     assert vlm["reachable"] is True
 
 

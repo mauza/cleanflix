@@ -11,6 +11,7 @@ from pathlib import Path
 from cleanflix.config import Settings
 from cleanflix.db import CleanFlixDB
 from cleanflix.detect.pipeline import run_detection
+from cleanflix.detect.visual import vision_ready
 from cleanflix.gpu_guard import check_gpu_guard
 from cleanflix.media_io import stage_source_file
 from cleanflix.models import FilterProfile, JobRecord, JobStage, JobStatus, JobType, MediaItem, RenderPlan
@@ -94,7 +95,7 @@ class CleanFlixWorker:
                 if path not in keep:
                     shutil.rmtree(path, ignore_errors=True)
 
-    def _blocked_reason(self, job: JobRecord) -> str | None:
+    def _blocked_reason(self, job: JobRecord, payload: dict) -> str | None:
         """Why a job cannot start now. Making a copy from an existing scan needs no GPU."""
         if job.job_type == JobType.RENDER_ONLY:
             return None
@@ -104,11 +105,13 @@ class CleanFlixWorker:
         # If GPU exists but VRAM is momentarily tight, wait unless CPU fallback is explicitly configured
         if gpu.available and not gpu.can_run_cuda and self.settings.whisper_device != "cpu":
             return gpu.reason
+        if self.settings.vlm_enabled and not payload.get("skip_visual") and not vision_ready(self.settings):
+            return "Waiting for the scene checker, which is offline. This starts by itself when it is back."
         return None
 
     def process_one(self) -> bool:
         for job, payload in self.db.queued_jobs():
-            reason = self._blocked_reason(job)
+            reason = self._blocked_reason(job, payload)
             if reason is None:
                 self._run(job, payload)
                 return True

@@ -87,8 +87,8 @@ def check_gpu_guard(
             can_run_cuda=False,
             in_schedule_window=False,
             reason=(
-                f"Outside overnight window ({settings.overnight_start_hour:02d}:00-"
-                f"{settings.overnight_end_hour:02d}:00); pass force_now=True to run immediately"
+                f"Runs overnight, between {settings.overnight_start_hour:02d}:00 and "
+                f"{settings.overnight_end_hour:02d}:00."
             ),
         )
 
@@ -101,7 +101,7 @@ def check_gpu_guard(
             free_mib=free,
             can_run_cuda=False,
             in_schedule_window=True,
-            reason=f"Free VRAM {free} MiB < required {min_req} MiB (yielding to active GPU workload)",
+            reason=f"Waiting for the graphics card: {free} MiB of video memory free, {min_req} needed.",
         )
 
     return GpuStatus(

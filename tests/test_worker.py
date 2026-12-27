@@ -65,6 +65,7 @@ def setup(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path / "data", work_dir=tmp_path / "work")
     gpu = GpuStatus(True, "gpu", 24000, 1000, 23000, True, True, "ready")
     monkeypatch.setattr(worker_module, "check_gpu_guard", lambda *a, **k: gpu)
+    monkeypatch.setattr(worker_module, "vision_ready", lambda _settings: True)
 
     def stage(source, dest, _settings):
         dest.mkdir(parents=True, exist_ok=True)
@@ -92,6 +93,16 @@ def test_a_failed_check_publishes_nothing(setup, monkeypatch) -> None:
     assert "vision model" in job.error
     assert db.get_manifest(MEDIA.media_id) is None
     assert list(worker.settings.work_dir.iterdir()) == []
+
+
+def test_a_film_waits_while_the_vision_model_is_offline(setup, monkeypatch) -> None:
+    db, worker, _ = setup
+    monkeypatch.setattr(worker_module, "vision_ready", lambda _settings: False)
+    monkeypatch.setattr(worker_module, "run_detection", lambda *a, **k: pytest.fail("started blind"))
+    db.create_job(_job(), _payload())
+    assert not worker.process_one()
+    job, _ = db.get_job("j1")
+    assert job.status == JobStatus.WAITING_GPU and "scene checker" in job.stage_message
 
 
 def test_a_full_job_copies_the_film_once_and_records_what_it_published(setup, monkeypatch) -> None:

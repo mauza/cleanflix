@@ -172,7 +172,7 @@ export function FilmPage({ mediaId }: { mediaId: string }) {
   let status: ReactNode;
   let primary: ReactNode;
   if (job) {
-    status = isRunning(job) ? `Cleaning now, ${timeLeft(job)}.` : `In the queue, ${timeLeft(job)}.`;
+    status = isRunning(job) ? `Cleaning now, ${timeLeft(job)}.` : job.status === "waiting_gpu" ? job.stage_message : `In the queue, ${timeLeft(job)}.`;
   } else if (watchUrl) {
     status = outOfDate
       ? "A clean copy is in Plex, without your latest changes."

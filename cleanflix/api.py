@@ -23,6 +23,7 @@ from cleanflix import __version__
 from cleanflix.auth import PlexAuthError, PlexAuthProvider, token_digest
 from cleanflix.config import Settings, get_settings
 from cleanflix.db import CleanFlixDB
+from cleanflix.detect.visual import vision_ready
 from cleanflix.eta import estimate, with_eta
 from cleanflix.gpu_guard import check_gpu_guard
 from cleanflix.mcf import export_mcf, import_mcf_entries
@@ -294,23 +295,16 @@ def create_app(
     @app.get("/api/system/status")
     def system_status(_owner=Depends(require_owner)) -> dict[str, Any]:
         gpu = check_gpu_guard(cfg)
-        vlm_ok = False
-        if cfg.vlm_enabled:
-            try:
-                r = httpx.get(
-                    f"{cfg.vlm_base_url.rstrip('/')}/models",
-                    headers={"Authorization": f"Bearer {cfg.vlm_api_key}"},
-                    timeout=2.5,
-                )
-                vlm_ok = r.status_code == 200
-            except Exception:
-                vlm_ok = False
         plex = PlexClient(cfg)
         return {
             "status": "ok",
             "version": __version__,
             "gpu": gpu.__dict__,
-            "vlm": {"enabled": cfg.vlm_enabled, "model": cfg.vlm_model, "reachable": vlm_ok},
+            "vlm": {
+                "enabled": cfg.vlm_enabled,
+                "model": cfg.vlm_model,
+                "reachable": cfg.vlm_enabled and vision_ready(cfg),
+            },
             "plex": {"configured": plex.configured},
             "schedule": {
                 "overnight_only": cfg.overnight_only,

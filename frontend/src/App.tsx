@@ -167,7 +167,7 @@ function Shell({ canSignOut, onSignedOut }: { canSignOut: boolean; onSignedOut: 
         )}
         {status?.vlm.enabled && !status.vlm.reachable && (
           <Problem title="The scene checker is offline">
-            New films will fail at the picture check until it is back. Films already checked are not affected.
+            New films wait in the queue until it is back. Films already checked can still be updated.
           </Problem>
         )}
         <Page path={path} />

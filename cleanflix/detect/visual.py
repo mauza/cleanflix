@@ -355,6 +355,36 @@ class VisionUnavailable(RuntimeError):
 VLM_RETRY_DELAYS_SEC = (2, 10, 30)
 
 
+_vision_checked: dict[str, tuple[float, bool]] = {}
+
+
+def vision_ready(settings: Settings) -> bool:
+    """Whether the vision model answers a one-token request; remembered for a minute.
+
+    A gateway lists its models even while every machine that serves them is off.
+    """
+    url = f"{settings.vlm_base_url.rstrip('/')}/chat/completions"
+    checked, ready = _vision_checked.get(url, (0.0, False))
+    if checked and time.monotonic() - checked < 60:
+        return ready
+    try:
+        resp = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {settings.vlm_api_key}"},
+            json={
+                "model": settings.vlm_model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}],
+            },
+            timeout=20.0,
+        )
+        ready = resp.status_code == 200
+    except httpx.HTTPError:
+        ready = False
+    _vision_checked[url] = (time.monotonic(), ready)
+    return ready
+
+
 def _ask_vlm(content: list[dict], settings: Settings) -> str | None:
     """One vision request, retried through short outages.
 

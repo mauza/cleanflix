@@ -67,7 +67,7 @@ export function Activity() {
                   {name(job)}
                   <span className="muted sentence">
                     {job.status === "waiting_gpu" && job.stage_message
-                      ? `Waiting for the graphics card. ${job.stage_message}`
+                      ? job.stage_message
                       : timeLeft(job)}
                   </span>
                 </span>
