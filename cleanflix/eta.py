@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from statistics import median
 
 from cleanflix.db import CleanFlixDB
-from cleanflix.models import JobRecord, JobStage, JobStatus, JobType
+from cleanflix.models import JobRecord, JobStage, JobStatus, JobType, MediaItem
 
 # Seconds per byte (copy, send) or per second of film (check, make) until enough jobs have finished
 DEFAULT_RATES = {
@@ -36,29 +36,35 @@ def _rates(db: CleanFlixDB) -> dict[JobStage, float]:
     return {stage: median(r) if len(r) >= 3 else DEFAULT_RATES[stage] for stage, r in seen.items()}
 
 
+def _remaining(job: JobRecord, payload: dict, rates: dict[JobStage, float]) -> float:
+    stages = [s for s in JobStage if s != JobStage.CHECK or job.job_type != JobType.RENDER_ONLY]
+    total = 0.0
+    for i, stage in enumerate(stages):
+        if any(later in job.stage_started for later in stages[i + 1 :]):
+            continue
+        needs = rates[stage] * _amount(stage, payload)
+        if stage in job.stage_started:
+            needs = max(0.0, needs - (datetime.now(UTC) - job.stage_started[stage]).total_seconds())
+        total += needs
+    return total
+
+
+def estimate(db: CleanFlixDB, media: MediaItem, job_type: JobType) -> float:
+    """Seconds a new job for this film would take, not counting the queue."""
+    job = JobRecord(id="", media_id=media.media_id, media_kind=media.kind, display_name="", job_type=job_type)
+    return round(_remaining(job, {"media": media.model_dump(mode="json")}, _rates(db)))
+
+
 def with_eta(db: CleanFlixDB, jobs: list[JobRecord]) -> list[JobRecord]:
     """Fill in eta_sec for running and queued jobs; a queued job also waits for everything ahead of it."""
-    running = [db.get_job(j.id) for j in jobs if j.status in RUNNING]
+    running = [db.get_job(j.id) for j in db.list_jobs() if j.status in RUNNING]
     waiting = [*[r for r in running if r], *db.queued_jobs()]
     if not waiting:
         return jobs
     rates = _rates(db)
-
-    def remaining(job: JobRecord, payload: dict) -> float:
-        stages = [s for s in JobStage if s != JobStage.CHECK or job.job_type != JobType.RENDER_ONLY]
-        total = 0.0
-        for i, stage in enumerate(stages):
-            if any(later in job.stage_started for later in stages[i + 1 :]):
-                continue
-            needs = rates[stage] * _amount(stage, payload)
-            if stage in job.stage_started:
-                needs = max(0.0, needs - (datetime.now(UTC) - job.stage_started[stage]).total_seconds())
-            total += needs
-        return total
-
     eta: dict[str, float] = {}
     ahead = 0.0
     for job, payload in waiting:
-        ahead += remaining(job, payload)
+        ahead += _remaining(job, payload, rates)
         eta[job.id] = round(ahead)
     return [j.model_copy(update={"eta_sec": eta.get(j.id)}) for j in jobs]

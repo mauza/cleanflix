@@ -1,0 +1,100 @@
+import type { AudioHit, Job, JobStage, ProfanityCategory, VisualCategory } from "./types";
+
+export const SCENE_LABELS: Record<VisualCategory, { label: string; hint: string }> = {
+  explicit_nudity: { label: "Nudity", hint: "Bare breasts, buttocks or genitals" },
+  partial_nudity: { label: "Partial nudity", hint: "Lingerie, or nudity hidden by sheets or shadow" },
+  sex_explicit: { label: "Sex", hint: "Sex shown on screen, even under covers" },
+  sex_implied: { label: "Implied sex", hint: "Bedroom scenes where it is clear what happens" },
+  kissing_passionate: { label: "Making out", hint: "Long, intense kissing" },
+  gore_violence: { label: "Gore", hint: "" },
+  false_positive: { label: "Nothing found", hint: "" },
+};
+
+export const WORD_LABELS: Record<ProfanityCategory, { label: string; hint: string }> = {
+  f_word: { label: "F-words", hint: "In every form" },
+  s_word: { label: "S-words", hint: "In every form" },
+  slur: { label: "Slurs", hint: "Hateful names for groups of people" },
+  blasphemy: { label: "God's name in vain", hint: "“Oh my God”, “Jesus!”. Real prayer is kept" },
+  sexual_language: { label: "Sexual language", hint: "Crude words for bodies and sex" },
+  mild: { label: "Mild swearing", hint: "Damn, hell, ass, crap" },
+  custom: { label: "Your own words", hint: "" },
+};
+
+export const STAGES: { key: JobStage; label: string }[] = [
+  { key: "copy", label: "Copying from the server" },
+  { key: "check", label: "Checking picture and sound" },
+  { key: "make", label: "Making the clean copy" },
+  { key: "send", label: "Sending to Plex" },
+];
+
+export const isRunning = (job: Job) => ["detecting", "rendering", "publishing"].includes(job.status);
+export const isWaiting = (job: Job) => ["queued", "waiting_gpu"].includes(job.status);
+export const isActive = (job: Job) => isRunning(job) || isWaiting(job);
+
+export function stageOf(job: Job): JobStage {
+  const started = STAGES.filter((s) => job.stage_started[s.key]);
+  return started.length ? started[started.length - 1].key : "copy";
+}
+
+export const count = (n: number, noun: string) => `${n || "No"} ${noun}${n === 1 ? "" : "s"}`;
+
+export function timecode(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const two = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
+}
+
+export function runtime(sec?: number | null): string {
+  if (!sec) return "";
+  const mins = Math.round(sec / 60);
+  return mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h ${mins % 60} min`;
+}
+
+export function about(sec: number): string {
+  if (sec < 60) return "under a minute";
+  return `about ${runtime(sec)}`;
+}
+
+export function ago(iso: string): string {
+  const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 24 * 60) return `${Math.floor(mins / 60)} h ago`;
+  const days = Math.floor(mins / 1440);
+  return days === 1 ? "yesterday" : `${days} days ago`;
+}
+
+export function episodeCode(season?: number | null, episode?: number | null): string {
+  return `S${season ?? 0} E${episode ?? 0}`;
+}
+
+const MASKED: ProfanityCategory[] = ["f_word", "s_word", "slur", "sexual_language"];
+
+/** "f**k": readable enough to judge, without printing it on a screen the kids may see. */
+export function maskWord(text: string, category: ProfanityCategory): string {
+  if (!MASKED.includes(category)) return text;
+  return text.replace(/[\p{L}\p{N}]{3,}/gu, (w) => w[0] + "*".repeat(w.length - 2) + w[w.length - 1]);
+}
+
+/** Split a line around the hit's own word, masking that word and every other swear found in the film. */
+export function maskedLine(hit: AudioHit, all: AudioHit[]): { before: string; word: string; after: string } {
+  const terms = [...new Set(all.filter((h) => MASKED.includes(h.category)).map((h) => h.matched_term))]
+    .sort((a, b) => b.length - a.length)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const others = terms.length ? new RegExp(`\\p{L}*(?:${terms.join("|")})\\p{L}*`, "giu") : null;
+  const mask = (s: string) => (others ? s.replace(others, (w) => maskWord(w, "f_word")) : s);
+  const text = hit.context_text;
+  // The context is centred on the hit, so with repeats the middle occurrence is the one meant
+  const spots: number[] = [];
+  for (let i = text.indexOf(hit.word); i >= 0; i = text.indexOf(hit.word, i + 1)) spots.push(i);
+  if (!spots.length) return { before: mask(text), word: "", after: "" };
+  const middle = (text.length - hit.word.length) / 2;
+  const at = spots.reduce((best, i) => (Math.abs(i - middle) < Math.abs(best - middle) ? i : best));
+  return {
+    before: mask(text.slice(0, at)),
+    word: maskWord(hit.word, hit.category),
+    after: mask(text.slice(at + hit.word.length)),
+  };
+}

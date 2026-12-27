@@ -345,8 +345,20 @@ class CleanFlixDB:
         )
 
     def list_jobs(self, limit: int = 100) -> list[JobRecord]:
+        """Running jobs, then waiting ones, then finished ones, each newest first."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                ORDER BY CASE
+                    WHEN status IN ('detecting', 'rendering', 'publishing') THEN 0
+                    WHEN status IN ('queued', 'waiting_gpu') THEN 1
+                    ELSE 2
+                END, created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [self._row_to_job(r) for r in rows]
 
     def get_job(self, job_id: str) -> tuple[JobRecord, dict] | None:

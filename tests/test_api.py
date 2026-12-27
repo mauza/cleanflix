@@ -6,18 +6,25 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from cleanflix import api as api_module
 from cleanflix.api import create_app
 from cleanflix.auth import PlexAuthError, PlexAuthProvider
 from cleanflix.config import Settings
+from cleanflix.db import CleanFlixDB
 from cleanflix.models import (
     AudioHit,
     FilterManifest,
+    FilterProfile,
+    JobRecord,
+    JobStage,
+    JobStatus,
     MediaItem,
     MediaKind,
     ProfanityCategory,
     VisualCategory,
     VisualInterval,
 )
+from cleanflix.render.plan import compile_render_plan
 
 
 class FakePlexAuth(PlexAuthProvider):
@@ -264,3 +271,78 @@ def test_system_status_authenticates_to_vlm_gateway(tmp_path: Path, monkeypatch)
     vlm = client.get("/api/system/status").json()["vlm"]
     assert seen["url"] == "http://gateway.test/v1/models"
     assert vlm["reachable"] is True
+
+
+def _film(tmp_path: Path) -> tuple[TestClient, CleanFlixDB]:
+    client = _make_client(tmp_path)
+    db = client.app.state.db
+    media = MediaItem(
+        media_id="file:abc", kind=MediaKind.MOVIE, title="Film", source_path="/x/Film.mkv", duration_sec=6000
+    )
+    hit = AudioHit(
+        id="a1",
+        start_sec=60,
+        end_sec=60.4,
+        word="fuck",
+        matched_term="fuck",
+        category=ProfanityCategory.F_WORD,
+    )
+    db.save_manifest(FilterManifest(media=media, audio_hits=[hit]))
+    return client, db
+
+
+def test_film_page_counts_changes_that_are_not_in_plex_yet(tmp_path: Path) -> None:
+    client, db = _film(tmp_path)
+    assert client.get("/api/media/file:nope").status_code == 404
+    film = client.get("/api/media/file:abc").json()
+    assert film["plan"]["total_muted_count"] == 1
+    assert film["pending_changes"] is None  # Nothing published yet
+    assert film["estimate_sec"]["full"] > film["estimate_sec"]["render_only"] > 0
+
+    manifest = db.get_manifest("file:abc")
+    db.mark_clean_output("file:abc", "/clean/Film.mkv", compile_render_plan(manifest, FilterProfile()))
+    assert client.get("/api/media/file:abc").json()["pending_changes"] == 0
+    keep = {"overrides": [{"target_id": "a1", "target_type": "audio", "force_action": "keep"}]}
+    assert client.put("/api/manifests/file:abc/overrides", json=keep).status_code == 200
+    assert client.get("/api/media/file:abc").json()["pending_changes"] == 1
+
+
+def test_retry_after_the_check_only_repeats_the_render(tmp_path: Path) -> None:
+    client, db = _film(tmp_path)
+    job = client.post("/api/jobs", json={"media_id": "file:abc"}).json()
+    assert client.post(f"/api/jobs/{job['id']}/retry").status_code == 400  # Still waiting
+    db.update_job(job["id"], stage=JobStage.MAKE, status=JobStatus.RENDERING)
+    db.update_job(job["id"], status=JobStatus.FAILED)
+    again = client.post(f"/api/jobs/{job['id']}/retry").json()
+    assert (again["job_type"], again["status"]) == ("render_only", "queued")
+    assert client.post(f"/api/jobs/{again['id']}/cancel").json() == {"cancelled": True}
+    assert client.post(f"/api/jobs/{again['id']}/cancel").status_code == 400
+
+
+def test_running_job_stays_listed_behind_a_long_queue(tmp_path: Path) -> None:
+    client, db = _film(tmp_path)
+    first = client.post("/api/jobs", json={"media_id": "file:abc"}).json()
+    db.update_job(first["id"], stage=JobStage.COPY, status=JobStatus.DETECTING)
+    for i in range(120):
+        item = MediaItem(
+            media_id=f"file:{i}", kind=MediaKind.EPISODE, title="E", source_path="/x", duration_sec=1500
+        )
+        db.create_job(
+            JobRecord(id=f"q{i}", media_id=item.media_id, media_kind=item.kind, display_name="E"),
+            payload={"media": item.model_dump(mode="json")},
+        )
+    jobs = client.get("/api/jobs").json()
+    assert jobs[0]["id"] == first["id"]
+    assert jobs[0]["eta_sec"] > 0
+
+
+def test_pages_of_the_web_app_load_from_their_own_address(tmp_path: Path, monkeypatch) -> None:
+    dist = tmp_path / "frontend" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<title>CleanFlix</title>")
+    monkeypatch.setattr(api_module, "__file__", str(tmp_path / "cleanflix" / "api.py"))
+    client = _make_client(tmp_path)
+    for path in ("/", "/activity", "/media/plex%3A1"):
+        assert "CleanFlix" in client.get(path).text
+    assert client.get("/api/nope").status_code == 404
+    assert client.get("/assets/old-build.js").status_code == 404

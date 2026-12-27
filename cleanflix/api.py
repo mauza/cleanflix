@@ -23,7 +23,7 @@ from cleanflix import __version__
 from cleanflix.auth import PlexAuthError, PlexAuthProvider, token_digest
 from cleanflix.config import Settings, get_settings
 from cleanflix.db import CleanFlixDB
-from cleanflix.eta import with_eta
+from cleanflix.eta import estimate, with_eta
 from cleanflix.gpu_guard import check_gpu_guard
 from cleanflix.mcf import export_mcf, import_mcf_entries
 from cleanflix.media_io import compute_clean_output_path, media_item_from_path
@@ -400,7 +400,10 @@ def create_app(
             "pending_changes": count_changes(manifest.published, plan)
             if manifest and manifest.published
             else None,
-            "after_clips": sorted(p.name.removesuffix(".after.mp3") for p in clips.glob("*.after.mp3")),
+            "after_clips": {
+                f.name.removesuffix(".after.mp3"): f"{clips.name}/{f.name}" for f in clips.glob("*.after.mp3")
+            },
+            "estimate_sec": {t: estimate(db, media, t) for t in (JobType.FULL, JobType.RENDER_ONLY)},
             "clean_rating_key": clean_key,
             "plex_server_id": plex.server_id() if clean_key else None,
             "jobs": with_eta(db, [j for j in db.list_jobs() if j.media_id == media_id]),

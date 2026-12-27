@@ -4,15 +4,18 @@ Self-hosted VidAngel-style content filter for Plex **Movies** and **TV Shows**.
 
 ## How It Works
 
-1. **Triage (Stage 0)**: Reads Plex library items (Movies & TV Shows), checks local manifests and MovieContentFilter (MCF) imports, and fetches IMDb Parents Guide advisories so titles with no sex/nudity skip visual GPU scanning.
-2. **Detection (Stage 1)**:
-   - **Audio (`detect/audio.py`)**: Word-level speech transcription (Cohere Transcribe 2.0 Nano, `faster-whisper` fallback) cross-checked with subtitles and disambiguated via a local LLM into configurable profanity tiers.
-   - **Visual (`detect/visual.py`)**: NVDEC frame sampling + `PySceneDetect` shot boundaries + `NudeNet` + local multimodal VLM verification to classify explicit/partial nudity, explicit/implied sex scenes, and kissing while rejecting false positives.
-3. **Review & Profiles (Stage 2)**: FastAPI + React web UI to configure VidAngel-style filter profiles, inspect blurred scene thumbnails and 3-second profanity clips, override false positives, and trigger fast re-renders.
-4. **Render & Publish (Stage 3)**:
-   - Windowed vocal-only muting (RoFormer / center-channel targeting) with smooth cosine fades so background music and SFX keep playing.
-   - Frame-accurate GOP-edge smart cutting (`smartcut` / FFmpeg hybrid) + audio crossfades + resynced/scrubbed `.srt` subtitles.
-   - Publishes Movies as Plex Pass `{edition-Clean}` in `Movies-Clean/` and TV episodes in `TV-Clean/`.
+1. **Copy**: One copy of the film goes to local scratch and serves every later step. Detection and rendering never read from the media share.
+2. **Check** (`detect/`), once per file:
+   - **Sound**: Word-level speech-to-text (Cohere Transcribe 2.0 Nano, `faster-whisper` as fallback) is cross-checked with the subtitles. A local LLM sorts out words with innocent meanings.
+   - **Picture**: One frame a second, decoded on the GPU and tone-mapped from HDR. NudeNet flags skin, and a multimodal model looks at the whole film and at every flagged moment. Films that the IMDb Parents Guide lists as free of sex and nudity skip this.
+   - A check that cannot finish fails. A half-checked film is never published.
+3. **Make** (`render/`), from the check plus the rule set plus your own choices, so changing your mind never repeats the check:
+   - **Words**: A speech separation model (Bandit v2) takes the voice out of the front channels for the length of the word. Music and effects keep playing.
+   - **Scenes**: Cut to the frame. Only the video next to a cut is re-encoded.
+   - **Subtitles**: Blanked and re-timed the same way.
+4. **Send**: The clean copy is written once to `Movies-Clean/` as a Plex edition called "Clean", or to `TV-Clean/`. Originals are never changed.
+
+The web UI has three pages: the library, the activity queue and the rules. Each film has its own page with everything that was found, where any word or scene can be kept or taken out.
 
 ## Quick Start
 
