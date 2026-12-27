@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     vlm_api_key: str = "not-needed"
     vlm_model: str = "qwen4-35b-a3b"
     vlm_max_images_per_request: int = 4
+    vlm_parallel_requests: int = 4
     vlm_enabled: bool = True
 
     # Detection settings
@@ -90,10 +91,8 @@ class Settings(BaseSettings):
     whisper_device: str = "auto"  # "auto", "cuda", "cpu"
     whisper_compute_type: str = "int8"
     visual_sample_fps: float = 1.0
-    visual_detail_fps: float = 2.0
     nudenet_threshold: float = 0.45
     enable_vocal_separation: bool = True
-    vocal_separator_model: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 
     # GPU guard (yield when other GPU workloads need VRAM or outside overnight window)
     min_free_vram_mib: int = 2000

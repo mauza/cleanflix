@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 import time
@@ -16,24 +17,28 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cleanflix import __version__
 from cleanflix.auth import PlexAuthError, PlexAuthProvider, token_digest
 from cleanflix.config import Settings, get_settings
 from cleanflix.db import CleanFlixDB
+from cleanflix.eta import with_eta
 from cleanflix.gpu_guard import check_gpu_guard
 from cleanflix.mcf import export_mcf, import_mcf_entries
 from cleanflix.media_io import compute_clean_output_path, media_item_from_path
 from cleanflix.models import (
     FilterProfile,
     JobRecord,
+    JobStage,
+    JobStatus,
     JobType,
     MediaItem,
     MediaKind,
     UserOverride,
 )
 from cleanflix.plex_client import PlexClient, is_safe_plex_thumb_path
-from cleanflix.render.plan import compile_render_plan
+from cleanflix.render.plan import compile_render_plan, count_changes
 from cleanflix.worker import CleanFlixWorker
 
 log = logging.getLogger(__name__)
@@ -72,6 +77,18 @@ class ImportMcfRequest(BaseModel):
 
 class OverridesPayload(BaseModel):
     overrides: list[UserOverride] = Field(default_factory=list)
+
+
+class SinglePageApp(StaticFiles):
+    """Serve the built frontend, with index.html for its client-side routes (/media/..., /activity)."""
+
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404 or path.startswith(("api/", "assets/")):
+                raise
+            return await super().get_response("index.html", scope)
 
 
 def create_app(
@@ -325,28 +342,69 @@ def create_app(
             headers={"Cache-Control": "private, max-age=3600"},
         )
 
+    def library_items(plex: PlexClient, items: list[MediaItem], kind: MediaKind) -> list[dict[str, Any]]:
+        """Plex items plus whether each has a scan, and the clean copy Plex can play (if any)."""
+        scanned = {m["media_id"] for m in db.list_manifests(kind=kind)}
+        clean = plex.clean_copies(kind)
+        return [
+            {
+                **item.model_dump(
+                    mode="json",
+                    include={
+                        "media_id", "kind", "title", "year", "duration_sec", "plex_rating_key", "thumb_path",
+                        "content_rating", "genres", "season_number", "episode_number", "episode_title",
+                    },
+                ),
+                "has_manifest": item.media_id in scanned,
+                "clean_rating_key": clean.get(compute_clean_output_path(item, cfg)),
+            }
+            for item in items
+        ]  # fmt: skip
+
     @app.get("/api/library/movies")
-    def list_movies(
-        search: str = Query(default=""),
-        limit: int = Query(default=200, le=1000),
-        _owner=Depends(require_owner),
-    ) -> dict[str, Any]:
+    def list_movies(search: str = Query(default=""), _owner=Depends(require_owner)) -> dict[str, Any]:
         plex = PlexClient(cfg)
         if not plex.configured:
             return {"configured": False, "items": []}
-        movies = plex.list_movies(search=search, limit=limit)
-        manifests = {m["media_id"]: m for m in db.list_manifests(kind=MediaKind.MOVIE)}
-        enriched = []
-        for mv in movies:
-            rec = mv.model_dump(mode="json")
-            m_info = manifests.get(mv.media_id)
-            rec["has_manifest"] = m_info is not None
-            rec["clean_output_path"] = m_info["clean_output_path"] if m_info else None
-            rec["audio_hit_count"] = m_info["audio_hit_count"] if m_info else 0
-            rec["visual_interval_count"] = m_info["visual_interval_count"] if m_info else 0
-            rec["planned_clean_path"] = compute_clean_output_path(mv, cfg)
-            enriched.append(rec)
-        return {"configured": True, "items": enriched}
+        items = library_items(plex, plex.list_movies(search=search), MediaKind.MOVIE)
+        return {"configured": True, "items": items, "plex_server_id": plex.server_id()}
+
+    @app.get("/api/media/{media_id:path}")
+    def get_media(
+        media_id: str, profile_id: str = "default", _owner=Depends(require_owner)
+    ) -> dict[str, Any]:
+        """Everything the page of one film or episode shows."""
+        plex = PlexClient(cfg)
+        manifest = db.get_manifest(media_id)
+        media = manifest.media if manifest else None
+        rating_key = media_id.removeprefix("plex:")
+        if plex.configured and rating_key != media_id:
+            try:
+                media = plex.get_media_item(rating_key)
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                log.warning("Plex has no details for %s: %s", media_id, exc)
+        if media is None:
+            raise HTTPException(status_code=404, detail="Film not found")
+        clean_key = None
+        if plex.configured:
+            clean_key = plex.clean_copies(media.kind).get(compute_clean_output_path(media, cfg))
+        plan = (
+            compile_render_plan(manifest, db.get_profile(profile_id) or FilterProfile()) if manifest else None
+        )
+        clips = cfg.clips_dir / hashlib.sha1(media_id.encode("utf-8")).hexdigest()[:16]
+        return {
+            "media": media,
+            "manifest": manifest,
+            "plan": plan,
+            # None: there is a clean copy, but it predates the record of what was changed in it
+            "pending_changes": count_changes(manifest.published, plan)
+            if manifest and manifest.published
+            else None,
+            "after_clips": sorted(p.name.removesuffix(".after.mp3") for p in clips.glob("*.after.mp3")),
+            "clean_rating_key": clean_key,
+            "plex_server_id": plex.server_id() if clean_key else None,
+            "jobs": with_eta(db, [j for j in db.list_jobs() if j.media_id == media_id]),
+        }
 
     @app.get("/api/library/shows")
     def list_shows(
@@ -364,19 +422,8 @@ def create_app(
         plex = PlexClient(cfg)
         if not plex.configured:
             raise HTTPException(status_code=400, detail="Plex is not configured")
-        episodes = plex.list_show_episodes(show_key)
-        manifests = {m["media_id"]: m for m in db.list_manifests(kind=MediaKind.EPISODE)}
-        enriched = []
-        for ep in episodes:
-            rec = ep.model_dump(mode="json")
-            m_info = manifests.get(ep.media_id)
-            rec["has_manifest"] = m_info is not None
-            rec["clean_output_path"] = m_info["clean_output_path"] if m_info else None
-            rec["audio_hit_count"] = m_info["audio_hit_count"] if m_info else 0
-            rec["visual_interval_count"] = m_info["visual_interval_count"] if m_info else 0
-            rec["planned_clean_path"] = compute_clean_output_path(ep, cfg)
-            enriched.append(rec)
-        return {"items": enriched}
+        episodes = library_items(plex, plex.list_show_episodes(show_key), MediaKind.EPISODE)
+        return {"items": episodes, "plex_server_id": plex.server_id()}
 
     @app.post("/api/library/scan-collection")
     def scan_collection(
@@ -403,8 +450,9 @@ def create_app(
                 profile_id=profile_id,
                 force_now=force_now,
             )
-            db.create_job(job, payload={"media": item.model_dump(mode="json"), "publish_to_plex": True})
-            queued.append(job)
+            payload = {"media": item.model_dump(mode="json"), "publish_to_plex": True}
+            if db.create_job(job, payload=payload) is job:
+                queued.append(job)
         return {"collection": cfg.plex_collection_trigger, "found": len(items), "queued": len(queued)}
 
     # ---- Filter Profiles ----
@@ -489,7 +537,7 @@ def create_app(
 
     @app.get("/api/jobs")
     def list_jobs(limit: int = Query(default=100, le=500), _owner=Depends(require_owner)) -> list[JobRecord]:
-        return db.list_jobs(limit=limit)
+        return with_eta(db, db.list_jobs(limit=limit))
 
     @app.post("/api/jobs")
     def enqueue_job(req: EnqueueJobRequest, _owner=Depends(require_owner)) -> JobRecord:
@@ -546,18 +594,35 @@ def create_app(
                 profile_id=req.profile_id,
                 force_now=req.force_now,
             )
-            db.create_job(
-                job,
-                payload={"media": ep.model_dump(mode="json"), "publish_to_plex": req.publish_to_plex},
-            )
-            jobs.append(job)
+            payload = {"media": ep.model_dump(mode="json"), "publish_to_plex": req.publish_to_plex}
+            if db.create_job(job, payload=payload) is job:
+                jobs.append(job)
         return {"queued": len(jobs), "jobs": jobs}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, _owner=Depends(require_owner)) -> dict[str, bool]:
         if not db.cancel_job(job_id):
-            raise HTTPException(status_code=400, detail="Job cannot be cancelled (not queued or not found)")
+            raise HTTPException(status_code=400, detail="This job is already finishing or done.")
         return {"cancelled": True}
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: str, _owner=Depends(require_owner)) -> JobRecord:
+        """Queue a failed or cancelled job again; one that got past the check only repeats the render."""
+        found = db.get_job(job_id)
+        if not found or found[0].status not in {JobStatus.FAILED, JobStatus.CANCELLED}:
+            raise HTTPException(status_code=400, detail="Only a failed or cancelled job can be retried.")
+        old, payload = found
+        checked = JobStage.MAKE in old.stage_started and db.get_manifest(old.media_id) is not None
+        job = JobRecord(
+            id=f"job-{uuid.uuid4().hex[:10]}",
+            media_id=old.media_id,
+            media_kind=old.media_kind,
+            display_name=old.display_name,
+            job_type=JobType.RENDER_ONLY if checked else old.job_type,
+            profile_id=old.profile_id,
+            force_now=old.force_now,
+        )
+        return db.create_job(job, payload=payload)
 
     # ---- Radarr / Sonarr Upgrade Webhooks ----
 
@@ -598,7 +663,7 @@ def create_app(
     # Serve built React frontend if present
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if frontend_dist.is_dir():
-        app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
+        app.mount("/", SinglePageApp(directory=str(frontend_dist), html=True), name="frontend")
 
     return app
 

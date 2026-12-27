@@ -14,6 +14,7 @@ from typing import Callable
 from cleanflix.config import cpu_budget
 from cleanflix.media_io import AudioStreamInfo, MediaProbe
 from cleanflix.models import RenderPlan
+from cleanflix.render.audio import encode_args
 
 log = logging.getLogger(__name__)
 
@@ -74,8 +75,9 @@ def _mux_no_cuts(
     audio_info: AudioStreamInfo,
     out_mkv: Path,
     clean_srt_path: Path | None = None,
+    strip_dolby_vision: bool = False,
 ) -> Path:
-    """Zero-reencode remux when no visual scenes are skipped (runs in seconds)."""
+    """Zero-reencode remux of the video with the clean audio (runs in seconds)."""
     cmd = [
         "ffmpeg",
         "-y",
@@ -96,6 +98,7 @@ def _mux_no_cuts(
         "1:a:0",
         "-c:v",
         "copy",
+        *(["-bsf:v", "dovi_rpu=strip=1"] if strip_dolby_vision else []),
         "-c:a",
         "copy",
         "-metadata:s:a:0",
@@ -228,6 +231,7 @@ def _choose_cpu_video_encoder(probe: MediaProbe) -> list[str]:
 def _ffmpeg_cut_segments(
     muxed_full_mkv: Path,
     probe: MediaProbe,
+    audio_info: AudioStreamInfo,
     keep_segments: list[tuple[float, float]],
     out_mkv: Path,
     work_dir: Path,
@@ -258,12 +262,6 @@ def _ffmpeg_cut_segments(
         filter_parts.append(f"{av_inputs}concat=n={n_seg}:v=1:a=1[vout][aout]")
 
         filter_complex = ";".join(filter_parts)
-        audio_enc = (
-            ["-c:a", "eac3", "-b:a", "640k"]
-            if (probe.audio_streams and probe.audio_streams[0].channels >= 6)
-            else ["-c:a", "aac", "-b:a", "256k"]
-        )
-
         threads = str(_cpu_budget())
         for enc_args in (_choose_video_encoder(probe), _choose_cpu_video_encoder(probe)):
             cmd = [
@@ -282,7 +280,7 @@ def _ffmpeg_cut_segments(
                 "-map",
                 "[aout]",
                 *enc_args,
-                *audio_enc,
+                *encode_args(audio_info),
                 str(out_mkv),
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
@@ -313,10 +311,7 @@ def _ffmpeg_cut_segments(
                 "-i",
                 str(muxed_full_mkv),
                 *enc_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "256k",
+                *encode_args(audio_info),
                 str(seg_file),
             ],
             check=True,
@@ -368,15 +363,18 @@ def render_cut_video(
     if progress_cb:
         progress_cb(0.2, "Muxing clean audio before scene cutting")
     full_clean_mkv = work_dir / "full_clean_audio.mkv"
-    _mux_no_cuts(video_path, clean_audio_path, audio_info, full_clean_mkv, clean_srt_path=None)
+    # Re-encoded frames at a cut have no Dolby Vision metadata, so drop it and keep the HDR10 or SDR picture
+    # underneath. Profile 5 has no such picture and must be re-encoded whole.
+    strip_dv = probe.dolby_vision_profile is not None and probe.dolby_vision_profile != 5
+    _mux_no_cuts(video_path, clean_audio_path, audio_info, full_clean_mkv, strip_dolby_vision=strip_dv)
 
     cut_only_mkv = work_dir / "cut_video.mkv"
     if progress_cb:
         progress_cb(0.4, f"Smart-cutting {len(plan.skip_intervals)} scene(s)")
 
-    # Prefer smartcut when not Dolby Vision (smartcut preserves 99% of frames untouched)
+    # Prefer smartcut, which leaves 99% of frames untouched
     used_smartcut = False
-    if not probe.is_dolby_vision:
+    if probe.dolby_vision_profile != 5:
         used_smartcut = _try_smartcut(full_clean_mkv, plan.keep_segments, cut_only_mkv)
 
     if not used_smartcut:
@@ -385,6 +383,7 @@ def render_cut_video(
         _ffmpeg_cut_segments(
             full_clean_mkv,
             probe,
+            audio_info,
             plan.keep_segments,
             cut_only_mkv,
             work_dir,

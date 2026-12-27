@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from urllib.parse import urlencode
+import time
 
 import httpx
 
@@ -104,7 +104,39 @@ class PlexClient:
         data = self._get_json("/library/sections")
         return data.get("MediaContainer", {}).get("Directory", [])
 
-    def list_movies(self, search: str = "", limit: int = 500) -> list[MediaItem]:
+    def _media_item(self, raw: dict, show: dict | None = None) -> MediaItem | None:
+        """Map a Plex movie or episode (with its show's metadata when known); None when it has no file."""
+        fp, size, dur = _first_part_info(raw)
+        if not fp:
+            return None
+        show = show or {}
+        rkey = str(raw["ratingKey"])
+        guids = [own or inherited for own, inherited in zip(_extract_guids(raw), _extract_guids(show))]
+        episode = raw.get("type") == "episode"
+        return MediaItem(
+            media_id=f"plex:{rkey}",
+            kind=MediaKind.EPISODE if episode else MediaKind.MOVIE,
+            title=raw.get("title", "Unknown"),
+            year=raw.get("year") or show.get("year"),
+            source_path=self._map_plex_path_to_host(fp),
+            file_size=size,
+            duration_sec=dur,
+            plex_rating_key=rkey,
+            imdb_id=guids[0],
+            tmdb_id=guids[1],
+            tvdb_id=guids[2],
+            show_title=(show.get("title") or raw.get("grandparentTitle")) if episode else None,
+            show_year=show.get("year") if episode else None,
+            season_number=raw.get("parentIndex") if episode else None,
+            episode_number=raw.get("index") if episode else None,
+            episode_title=raw.get("title") if episode else None,
+            thumb_path=_safe_thumb(raw),
+            content_rating=raw.get("contentRating") or show.get("contentRating"),
+            summary=raw.get("summary"),
+            genres=_extract_genres(raw),
+        )
+
+    def list_movies(self, search: str = "", limit: int = 10000) -> list[MediaItem]:
         section_id = self.settings.plex_movies_section_id
         params: dict[str, str | int] = {
             "includeGuids": 1,
@@ -114,36 +146,35 @@ class PlexClient:
         if search:
             params["title"] = search
         data = self._get_json(f"/library/sections/{section_id}/all", params=params)
-        items: list[MediaItem] = []
-        for raw in data.get("MediaContainer", {}).get("Metadata", []):
+        items = [
+            self._media_item(raw)
+            for raw in data.get("MediaContainer", {}).get("Metadata", [])
             # Skip already-clean editions when listing source movies
-            if (raw.get("editionTitle") or "").lower() == self.settings.plex_edition_name.lower():
-                continue
-            fp, size, dur = _first_part_info(raw)
-            if not fp:
-                continue
-            imdb_id, tmdb_id, tvdb_id = _extract_guids(raw)
-            rkey = str(raw["ratingKey"])
-            items.append(
-                MediaItem(
-                    media_id=f"plex:{rkey}",
-                    kind=MediaKind.MOVIE,
-                    title=raw.get("title", "Unknown"),
-                    year=raw.get("year"),
-                    source_path=self._map_plex_path_to_host(fp),
-                    file_size=size,
-                    duration_sec=dur,
-                    plex_rating_key=rkey,
-                    imdb_id=imdb_id,
-                    tmdb_id=tmdb_id,
-                    tvdb_id=tvdb_id,
-                    thumb_path=_safe_thumb(raw),
-                    content_rating=raw.get("contentRating"),
-                    summary=raw.get("summary"),
-                    genres=_extract_genres(raw),
-                )
-            )
-        return items
+            if (raw.get("editionTitle") or "").lower() != self.settings.plex_edition_name.lower()
+        ]
+        return [item for item in items if item]
+
+    def clean_copies(self, kind: MediaKind) -> dict[str, str]:
+        """Clean files Plex can play right now: host path -> rating key."""
+        if kind == MediaKind.MOVIE:
+            section_id = self.settings.plex_movies_section_id
+            params: dict[str, str | int] = {"editionTitle": self.settings.plex_edition_name}
+        else:
+            section_id = self.settings.plex_clean_tv_section_id
+            params = {"type": 4}
+        if not section_id:
+            return {}
+        data = self._get_json(f"/library/sections/{section_id}/all", params=params)
+        return {
+            self._map_plex_path_to_host(part["file"]): str(raw["ratingKey"])
+            for raw in data.get("MediaContainer", {}).get("Metadata", [])
+            for media in raw.get("Media") or []
+            for part in media.get("Part") or []
+            if part.get("file")
+        }
+
+    def server_id(self) -> str:
+        return str(self._get_json("/identity").get("MediaContainer", {}).get("machineIdentifier", ""))
 
     def list_shows(self, search: str = "", limit: int = 300) -> list[dict]:
         section_id = self.settings.plex_tv_section_id
@@ -177,47 +208,14 @@ class PlexClient:
         return shows
 
     def list_show_episodes(self, show_rating_key: str) -> list[MediaItem]:
-        show_meta = (
+        show = (
             self._get_json(f"/library/metadata/{show_rating_key}", params={"includeGuids": 1})
             .get("MediaContainer", {})
             .get("Metadata", [{}])[0]
         )
-        show_title = show_meta.get("title", "Unknown Show")
-        show_year = show_meta.get("year")
-        show_imdb, show_tmdb, show_tvdb = _extract_guids(show_meta)
-
         data = self._get_json(f"/library/metadata/{show_rating_key}/allLeaves", params={"includeGuids": 1})
-        episodes: list[MediaItem] = []
-        for raw in data.get("MediaContainer", {}).get("Metadata", []):
-            fp, size, dur = _first_part_info(raw)
-            if not fp:
-                continue
-            ep_imdb, ep_tmdb, ep_tvdb = _extract_guids(raw)
-            rkey = str(raw["ratingKey"])
-            episodes.append(
-                MediaItem(
-                    media_id=f"plex:{rkey}",
-                    kind=MediaKind.EPISODE,
-                    title=raw.get("title", "Episode"),
-                    year=raw.get("year") or show_year,
-                    source_path=self._map_plex_path_to_host(fp),
-                    file_size=size,
-                    duration_sec=dur,
-                    plex_rating_key=rkey,
-                    imdb_id=ep_imdb or show_imdb,
-                    tmdb_id=ep_tmdb or show_tmdb,
-                    tvdb_id=ep_tvdb or show_tvdb,
-                    show_title=show_title,
-                    show_year=show_year,
-                    season_number=raw.get("parentIndex"),
-                    episode_number=raw.get("index"),
-                    episode_title=raw.get("title"),
-                    thumb_path=_safe_thumb(raw),
-                    content_rating=raw.get("contentRating") or show_meta.get("contentRating"),
-                    summary=raw.get("summary"),
-                )
-            )
-        return episodes
+        items = [self._media_item(raw, show) for raw in data.get("MediaContainer", {}).get("Metadata", [])]
+        return [item for item in items if item]
 
     def get_media_item(self, rating_key: str) -> MediaItem:
         data = self._get_json(f"/library/metadata/{rating_key}", params={"includeGuids": 1})
@@ -225,42 +223,18 @@ class PlexClient:
         if not meta_list:
             raise KeyError(f"Plex ratingKey not found: {rating_key}")
         raw = meta_list[0]
-        fp, size, dur = _first_part_info(raw)
-        if not fp:
-            raise ValueError(f"Plex item {rating_key} has no media file")
-        imdb_id, tmdb_id, tvdb_id = _extract_guids(raw)
-        mtype = raw.get("type")
-        if mtype == "episode":
-            return MediaItem(
-                media_id=f"plex:{rating_key}",
-                kind=MediaKind.EPISODE,
-                title=raw.get("title", "Episode"),
-                year=raw.get("year"),
-                source_path=self._map_plex_path_to_host(fp),
-                file_size=size,
-                duration_sec=dur,
-                plex_rating_key=str(rating_key),
-                imdb_id=imdb_id,
-                tmdb_id=tmdb_id,
-                tvdb_id=tvdb_id,
-                show_title=raw.get("grandparentTitle"),
-                season_number=raw.get("parentIndex"),
-                episode_number=raw.get("index"),
-                episode_title=raw.get("title"),
+        show = None
+        if raw.get("grandparentRatingKey"):
+            # Without the show's year an episode would publish to a different folder than its siblings
+            show = (
+                self._get_json(f"/library/metadata/{raw['grandparentRatingKey']}", params={"includeGuids": 1})
+                .get("MediaContainer", {})
+                .get("Metadata", [{}])[0]
             )
-        return MediaItem(
-            media_id=f"plex:{rating_key}",
-            kind=MediaKind.MOVIE,
-            title=raw.get("title", "Unknown"),
-            year=raw.get("year"),
-            source_path=self._map_plex_path_to_host(fp),
-            file_size=size,
-            duration_sec=dur,
-            plex_rating_key=str(rating_key),
-            imdb_id=imdb_id,
-            tmdb_id=tmdb_id,
-            tvdb_id=tvdb_id,
-        )
+        item = self._media_item(raw, show)
+        if item is None:
+            raise ValueError(f"Plex item {rating_key} has no media file")
+        return item
 
     def list_collection_items(self, collection_title: str | None = None) -> list[MediaItem]:
         """Find Movies and TV Shows/Episodes added to the 'Clean Me' Plex collection."""
@@ -315,25 +289,27 @@ class PlexClient:
                 ctype = "image/jpeg"
             return resp.content, ctype
 
-    def trigger_partial_scan(self, kind: MediaKind, host_folder_path: str) -> bool:
-        """Ask Plex to scan just the newly published clean folder."""
-        if not self.configured:
-            return False
+    def scan_and_wait(self, kind: MediaKind, host_file: str, timeout_sec: float = 90.0) -> bool:
+        """Ask Plex to scan just the published folder and wait until the clean file is in the library."""
         section_id = (
             self.settings.plex_clean_tv_section_id or self.settings.plex_tv_section_id
             if kind == MediaKind.EPISODE
             else self.settings.plex_movies_section_id
         )
-        if not section_id:
-            return False
-        plex_dir = self._map_host_path_to_plex(host_folder_path)
-        qs = urlencode({"path": plex_dir, "X-Plex-Token": self.token})
-        url = f"{self.base_url}/library/sections/{section_id}/refresh?{qs}"
+        folder = self._map_host_path_to_plex(host_file.rsplit("/", 1)[0])
         try:
             with httpx.Client(timeout=15.0) as client:
-                resp = client.get(url)
+                resp = client.get(
+                    f"{self.base_url}/library/sections/{section_id}/refresh",
+                    headers=self._headers(),
+                    params={"path": folder},
+                )
                 resp.raise_for_status()
-            return True
-        except Exception as exc:
-            log.warning("Plex partial scan failed for %s: %s", plex_dir, exc)
-            return False
+            deadline = time.monotonic() + timeout_sec
+            while time.monotonic() < deadline:
+                if host_file in self.clean_copies(kind):
+                    return True
+                time.sleep(3)
+        except httpx.HTTPError as exc:
+            log.warning("Plex scan failed for %s: %s", folder, exc)
+        return False

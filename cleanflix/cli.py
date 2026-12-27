@@ -39,7 +39,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             "resolution": f"{probe.width}x{probe.height}",
             "fps": round(probe.fps, 3),
             "is_hdr": probe.is_hdr,
-            "is_dolby_vision": probe.is_dolby_vision,
+            "dolby_vision_profile": probe.dolby_vision_profile,
             "audio_streams": [a.__dict__ for a in probe.audio_streams],
             "subtitle_streams": [s.__dict__ for s in probe.subtitle_streams],
         }
@@ -91,7 +91,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(plan.model_dump_json(indent=2))
         return 0
 
-    final_path, plan = run_render(
+    final_path, plan, _ = run_render(
         manifest,
         profile,
         settings,
@@ -132,7 +132,7 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         if args.profile
         else FilterProfile()
     )
-    final_path, plan = run_render(
+    final_path, plan, _ = run_render(
         manifest,
         profile,
         settings,

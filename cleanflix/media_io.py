@@ -20,6 +20,8 @@ _TV_FILENAME_RE = re.compile(
 )
 _MOVIE_YEAR_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<year>(?:19|20)\d{2})\)")
 
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
 
 @dataclass
 class AudioStreamInfo:
@@ -58,7 +60,7 @@ class MediaProbe:
     color_transfer: str | None = None
     color_primaries: str | None = None
     is_hdr: bool = False
-    is_dolby_vision: bool = False
+    dolby_vision_profile: int | None = None
     audio_streams: list[AudioStreamInfo] = field(default_factory=list)
     subtitle_streams: list[SubtitleStreamInfo] = field(default_factory=list)
 
@@ -105,9 +107,10 @@ def ffprobe_media(path: str | Path) -> MediaProbe:
     color_transfer = video_stream.get("color_transfer")
     color_primaries = video_stream.get("color_primaries")
     color_space = video_stream.get("color_space")
-    side_data = json.dumps(video_stream.get("side_data_list", [])).lower()
-    is_dv = "dovi" in side_data or "dolby vision" in side_data
-    is_hdr = is_dv or color_transfer in {"smpte2084", "arib-std-b67"}
+    dv_profile = next(
+        (d["dv_profile"] for d in video_stream.get("side_data_list", []) if "dv_profile" in d), None
+    )
+    is_hdr = dv_profile is not None or color_transfer in HDR_TRANSFERS
 
     audio_streams: list[AudioStreamInfo] = []
     sub_streams: list[SubtitleStreamInfo] = []
@@ -163,7 +166,7 @@ def ffprobe_media(path: str | Path) -> MediaProbe:
         color_transfer=color_transfer,
         color_primaries=color_primaries,
         is_hdr=is_hdr,
-        is_dolby_vision=is_dv,
+        dolby_vision_profile=dv_profile,
         audio_streams=audio_streams,
         subtitle_streams=sub_streams,
     )
@@ -281,10 +284,13 @@ def compute_clean_output_path(media: MediaItem, settings: Settings, edition_name
     return str(Path(settings.movies_clean_root) / folder / filename)
 
 
+SIDECAR_SRT_SUFFIXES = (".en.srt", ".eng.srt", ".srt", ".en.sdh.srt", ".eng.sdh.srt")
+
+
 def find_local_sidecar_srt(video_path: Path) -> Path | None:
     """Locate a matching .srt sidecar file next to a video file."""
     stem = video_path.stem
-    for suffix in (".en.srt", ".eng.srt", ".srt", ".en.sdh.srt", ".eng.sdh.srt"):
+    for suffix in SIDECAR_SRT_SUFFIXES:
         cand = video_path.with_name(stem + suffix)
         if cand.exists():
             return cand
@@ -338,7 +344,7 @@ def stage_source_file(source_path: str, work_dir: Path, settings: Settings) -> P
 
     remote_parent = str(Path(source_path).parent)
     stem = Path(source_path).stem
-    for suffix in (".en.srt", ".eng.srt", ".srt"):
+    for suffix in SIDECAR_SRT_SUFFIXES:
         remote_srt = f"{remote_parent}/{stem}{suffix}"
         chk = subprocess.run(
             [*ssh_run, f"test -f {shlex.quote(remote_srt)}"],

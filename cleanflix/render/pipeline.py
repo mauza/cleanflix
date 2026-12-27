@@ -30,9 +30,13 @@ def run_render(
     *,
     output_path: str | Path | None = None,
     publish_to_plex: bool = False,
+    local_video: Path | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
-) -> tuple[str, RenderPlan]:
-    """Render a clean MKV from a FilterManifest + FilterProfile and optionally publish to Plex."""
+) -> tuple[str, RenderPlan, list[str]]:
+    """Render a clean MKV from a FilterManifest + FilterProfile and optionally publish to Plex.
+
+    Returns (output path, plan, warnings).
+    """
     settings.ensure_dirs()
     media = manifest.media
     media_id_safe = hashlib.sha1(media.media_id.encode("utf-8")).hexdigest()[:16]
@@ -42,9 +46,10 @@ def run_render(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        if progress_cb:
-            progress_cb(0.03, f"Staging source for {media.display_name}")
-        local_video = stage_source_file(media.source_path, work_dir, settings)
+        if local_video is None:
+            if progress_cb:
+                progress_cb(0.03, f"Staging source for {media.display_name}")
+            local_video = stage_source_file(media.source_path, work_dir, settings)
         probe = ffprobe_media(local_video)
         if not manifest.media.duration_sec:
             manifest = manifest.model_copy(
@@ -66,7 +71,7 @@ def run_render(
                 progress_cb(0.08 + frac * 0.42, msg)
 
         clean_audio_path = work_dir / "clean_audio.mka"
-        clean_audio_path, audio_info = render_clean_audio(
+        clean_audio_path, audio_info, warnings = render_clean_audio(
             video_path=local_video,
             probe=probe,
             mute_windows=plan.mute_windows,
@@ -74,6 +79,7 @@ def run_render(
             work_dir=work_dir,
             settings=settings,
             fade_ms=profile.mute_fade_ms,
+            clips_dir=settings.clips_dir / media_id_safe,
             progress_cb=_audio_cb,
         )
 
@@ -116,14 +122,15 @@ def run_render(
                 plex = PlexClient(settings)
                 if plex.configured:
                     if progress_cb:
-                        progress_cb(0.95, "Triggering Plex partial scan")
-                    plex.trigger_partial_scan(media.kind, str(Path(final_path).parent))
+                        progress_cb(0.95, "Waiting for Plex to show it")
+                    if not plex.scan_and_wait(media.kind, final_path):
+                        warnings.append("Plex has not picked up the new file yet. Scan the library in Plex.")
 
         if progress_cb:
             progress_cb(
                 1.0,
                 f"Done: muted {plan.total_muted_count} word(s), skipped {len(plan.skip_intervals)} scene(s) ({plan.total_removed_sec:.1f}s)",
             )
-        return final_path, plan
+        return final_path, plan, warnings
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

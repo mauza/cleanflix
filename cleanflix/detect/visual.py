@@ -8,7 +8,10 @@ import json
 import logging
 import re
 import subprocess
+import tempfile
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -18,7 +21,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from cleanflix.config import Settings, cpu_budget
 from cleanflix.mcf import format_timestamp
-from cleanflix.media_io import MediaProbe
+from cleanflix.media_io import HDR_TRANSFERS, MediaProbe
 from cleanflix.models import AdvisorySummary, VisualCategory, VisualInterval
 
 log = logging.getLogger(__name__)
@@ -84,71 +87,69 @@ def detect_shot_boundaries_window(
         return []
 
 
-def detect_shot_boundaries(video_path: Path, threshold: float = 0.32) -> list[float]:
-    """Extract camera shot-cut timestamps via FFmpeg scene-change filter."""
-    cmd = [
-        "ffmpeg",
-        "-v",
-        "info",
-        "-threads",
-        str(cpu_budget()),
-        "-i",
-        str(video_path),
-        "-vf",
-        f"select='gt(scene,{threshold})',showinfo",
-        "-an",
-        "-f",
-        "null",
-        "-",
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        cuts = sorted({float(m.group(1)) for m in _PTS_RE.finditer(res.stderr)})
-        return cuts
-    except Exception as exc:
-        log.warning("Shot boundary detection failed: %s", exc)
-        return []
+def _run_ffmpeg_with_progress(
+    cmd: list[str], duration_sec: float, progress_cb: Callable[[float, str], None] | None
+) -> None:
+    """Run ffmpeg, reporting the fraction of duration_sec done; a raising callback (cancelled job) kills it."""
+    with tempfile.TemporaryFile("w+") as err:
+        proc = subprocess.Popen(
+            [cmd[0], "-progress", "pipe:1", *cmd[1:]], stdout=subprocess.PIPE, stderr=err, text=True
+        )
+        try:
+            for line in proc.stdout or ():
+                key, _, value = line.strip().partition("=")
+                if key == "out_time_us" and value.isdigit() and progress_cb:
+                    frac = min(1.0, int(value) / 1e6 / max(1.0, duration_sec))
+                    progress_cb(frac, f"Reading the picture ({int(frac * 100)}%)")
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            proc.stdout.close()  # type: ignore[union-attr]
+            proc.wait()
+        if proc.returncode:
+            err.seek(0)
+            raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=err.read()[-600:])
 
 
 def sample_video_frames(
     video_path: Path,
+    probe: MediaProbe,
     frames_dir: Path,
     fps: float = 1.0,
     width: int = 512,
-    start_sec: float | None = None,
-    end_sec: float | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
 ) -> list[tuple[float, Path]]:
-    """Extract downscaled JPEG frames using FFmpeg (NVDEC if available, CPU fallback)."""
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    pattern = str(frames_dir / "frame_%06d.jpg")
+    """Extract downscaled JPEG frames, decoding and scaling on the GPU when it can (CPU otherwise).
 
-    def _build_cmd(use_cuda: bool) -> list[str]:
+    HDR is tone-mapped to SDR: raw PQ frames look grey and washed out to detectors trained on SDR pictures.
+    """
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    hdr = probe.color_transfer in HDR_TRANSFERS
+    tonemap = (
+        f",zscale=tin={probe.color_transfer}:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,"
+        "zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        if hdr
+        else ""
+    )
+    pix = "p010le" if hdr else "nv12"
+    gpu = f"fps={fps},scale_cuda={width}:-2:format={pix},hwdownload,format={pix}"
+    cpu = f"fps={fps},scale={width}:-2"
+
+    def run(hwaccel: list[str], scale: str) -> None:
         cmd = ["ffmpeg", "-y", "-v", "error", "-threads", str(cpu_budget())]
-        if use_cuda:
-            cmd += ["-hwaccel", "cuda"]
-        if start_sec is not None:
-            cmd += ["-ss", f"{max(0.0, start_sec):.3f}"]
-        if end_sec is not None and start_sec is not None:
-            cmd += ["-t", f"{max(0.5, end_sec - start_sec):.3f}"]
-        cmd += [
-            "-i",
-            str(video_path),
-            "-vf",
-            f"fps={fps},scale={width}:-2",
-            "-q:v",
-            "4",
-            pattern,
-        ]
-        return cmd
+        # Frames nothing else refers to are half the decoding work and never needed at 1 fps
+        cmd += ["-skip_frame", "noref", *hwaccel, "-i", str(video_path), "-map", "0:v:0"]
+        cmd += ["-vf", f"{scale}{tonemap},format=yuv420p", "-q:v", "4", str(frames_dir / "frame_%06d.jpg")]
+        _run_ffmpeg_with_progress(cmd, probe.duration_sec, progress_cb)
 
     try:
-        subprocess.run(_build_cmd(use_cuda=True), check=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        subprocess.run(_build_cmd(use_cuda=False), check=True, capture_output=True)
+        run(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"], gpu)
+    except subprocess.CalledProcessError as exc:
+        log.warning("GPU frame extraction failed, decoding on the CPU instead: %s", exc.stderr)
+        run([], cpu)
 
-    base = start_sec or 0.0
-    files = sorted(frames_dir.glob("frame_*.jpg"))
-    return [(base + (idx / fps), f) for idx, f in enumerate(files)]
+    return [(idx / fps, f) for idx, f in enumerate(sorted(frames_dir.glob("frame_*.jpg")))]
 
 
 def _build_nudenet_detector(threads: int):
@@ -334,33 +335,87 @@ def verify_window_with_vlm(
         b64 = build_contact_sheet_b64(picked[i : i + 4])
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
+    text = _ask_vlm(content, settings)
     try:
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(
-                f"{settings.vlm_base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {settings.vlm_api_key}"},
-                json={
-                    "model": settings.vlm_model,
-                    "temperature": 0.0,
-                    "max_tokens": 256,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "messages": [{"role": "user", "content": content}],
-                },
-            )
-            resp.raise_for_status()
-            text = resp.json()["choices"][0]["message"]["content"]
-            m = re.search(r"\{.*\}", text, re.DOTALL)
-            if not m:
-                return None
-            data = json.loads(m.group(0))
-            cat = VisualCategory(data["category"])
-            # A benign verdict without a confidence must not count as a confident one (it trims scene edges)
-            conf = float(data.get("confidence", 0.0 if cat == VisualCategory.FALSE_POSITIVE else 0.8))
-            desc = str(data.get("description", "")).strip()
-            return cat, max(0.0, min(1.0, conf)), desc
-    except Exception as exc:
-        log.warning("VLM visual verification failed: %s", exc)
+        m = re.search(r"\{.*\}", text or "", re.DOTALL)
+        data = json.loads(m.group(0)) if m else {}
+        cat = VisualCategory(data["category"])
+        # A benign verdict without a confidence must not count as a confident one (it trims scene edges)
+        conf = float(data.get("confidence", 0.0 if cat == VisualCategory.FALSE_POSITIVE else 0.8))
+        return cat, max(0.0, min(1.0, conf)), str(data.get("description", "")).strip()
+    except (KeyError, TypeError, ValueError) as exc:
+        log.warning("Unreadable vision answer at %.0f s: %r (%s)", picked[0][0], (text or "")[:200], exc)
         return None
+
+
+class VisionUnavailable(RuntimeError):
+    """The vision model could not be reached, so the picture was not checked."""
+
+
+VLM_RETRY_DELAYS_SEC = (2, 10, 30)
+
+
+def _ask_vlm(content: list[dict], settings: Settings) -> str | None:
+    """One vision request, retried through short outages.
+
+    Raises VisionUnavailable when the model stays down: silence is not a clean verdict. Returns None when it
+    rejects this one request.
+    """
+    for delay in (*VLM_RETRY_DELAYS_SEC, None):
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                resp = client.post(
+                    f"{settings.vlm_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.vlm_api_key}"},
+                    json={
+                        "model": settings.vlm_model,
+                        "temperature": 0.0,
+                        "max_tokens": 256,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "messages": [{"role": "user", "content": content}],
+                    },
+                )
+            if resp.status_code in {400, 413, 422}:
+                log.warning("Vision model rejected a request: %s", resp.text[:200])
+                return None
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"]
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            if delay is None:
+                raise VisionUnavailable(f"vision model unavailable: {exc}") from exc
+            log.warning("Vision request failed (%s); retrying in %d s", exc, delay)
+            time.sleep(delay)
+    return None
+
+
+def _verify_windows(
+    windows: list[list[tuple[float, Path]]],
+    settings: Settings,
+    advisory: AdvisorySummary | None,
+    must_include: list[set[float]] | None = None,
+    on_done: Callable[[int], None] | None = None,
+) -> list[tuple[VisualCategory, float, str] | None]:
+    """Judge many windows, a few requests at a time, returning verdicts in window order."""
+    pool = ThreadPoolExecutor(max(1, settings.vlm_parallel_requests))
+    try:
+        futures = [
+            pool.submit(
+                verify_window_with_vlm,
+                w,
+                settings,
+                advisory=advisory,
+                must_include=must_include[i] if must_include else None,
+            )
+            for i, w in enumerate(windows)
+        ]
+        verdicts = []
+        for n, future in enumerate(futures, start=1):
+            verdicts.append(future.result())
+            if on_done:
+                on_done(n)
+        return verdicts
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 # Coarse sweep: 16 frames 3 s apart = 48 s per VLM call; refinement: 16 consecutive 1 s frames per call;
@@ -445,10 +500,12 @@ def sweep_scenes_with_vlm(
     settings: Settings,
     advisory: AdvisorySummary | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    unreadable: list[float] | None = None,
 ) -> list[SceneHit]:
-    """Find intimate scenes NudeNet can't see: coarse 80 s VLM sweep, then re-check flagged spans in 16 s windows.
+    """Find intimate scenes NudeNet can't see: coarse 48 s VLM sweep, then re-check flagged spans in 16 s windows.
 
     Same-category fine windows separated by at most one benign window merge, so a montage becomes one scene.
+    Start times of fine windows the VLM gave no usable answer for are appended to unreadable.
     """
     if not frames:
         return []
@@ -456,24 +513,29 @@ def sweep_scenes_with_vlm(
     coarse = frames[:: max(1, round(COARSE_STEP_SEC / frame_step))]
     batches = [coarse[i : i + 16] for i in range(0, len(coarse), 16)]
     spans: list[tuple[float, float]] = []
-    for n, batch in enumerate(batches):
-        if _flagged(verify_window_with_vlm(batch, settings, advisory=advisory), MIN_COARSE_CONFIDENCE):
+
+    def on_coarse(n: int) -> None:
+        if progress_cb:
+            progress_cb(0.7 + 0.1 * n / len(batches), f"VLM scene sweep {n}/{len(batches)}")
+
+    for batch, verdict in zip(batches, _verify_windows(batches, settings, advisory, on_done=on_coarse)):
+        # No usable answer is a reason to look closer, not a clean verdict
+        if verdict is None or _flagged(verdict, MIN_COARSE_CONFIDENCE):
             # Pad by one fine window each side: the scene may start/end just outside the sampled frames
             s, e = batch[0][0] - FINE_WINDOW_SEC, batch[-1][0] + COARSE_STEP_SEC + FINE_WINDOW_SEC
             if spans and s <= spans[-1][1]:
                 spans[-1] = (spans[-1][0], e)
             else:
                 spans.append((s, e))
-        if progress_cb:
-            progress_cb(0.7 + 0.1 * (n + 1) / len(batches), f"VLM scene sweep {n + 1}/{len(batches)}")
 
     hits: list[SceneHit] = []
     per_window = max(1, round(FINE_WINDOW_SEC / frame_step))
     for span_start, span_end in spans:
         span_frames = [(ts, fp) for ts, fp in frames if span_start <= ts < span_end]
-        for i in range(0, len(span_frames), per_window):
-            window = span_frames[i : i + per_window]
-            verdict = verify_window_with_vlm(window, settings, advisory=advisory)
+        windows = [span_frames[i : i + per_window] for i in range(0, len(span_frames), per_window)]
+        for window, verdict in zip(windows, _verify_windows(windows, settings, advisory)):
+            if verdict is None and unreadable is not None:
+                unreadable.append(window[0][0])
             if not verdict or not _flagged(verdict):
                 continue
             cat, conf, desc = verdict
@@ -486,8 +548,8 @@ def sweep_scenes_with_vlm(
                     prev.category, prev.description = cat, desc
             else:
                 hits.append(SceneHit(start, end, cat, conf, desc, window[len(window) // 2][1]))
-    for hit in hits:
-        _trim_scene_edges(hit, frames, frame_step, settings, advisory)
+    with ThreadPoolExecutor(max(1, settings.vlm_parallel_requests)) as pool:
+        list(pool.map(lambda hit: _trim_scene_edges(hit, frames, frame_step, settings, advisory), hits))
     return hits
 
 
@@ -498,19 +560,19 @@ def snap_interval_to_shots(
     duration_sec: float,
     max_snap_sec: float = 3.5,
 ) -> tuple[float, float, bool]:
-    """Snap interval start/end to nearby camera cuts so skips feel seamless."""
+    """Snap interval start/end outward to nearby camera cuts so skips feel seamless and never expose footage."""
     if not shot_cuts:
         return max(0.0, start_sec), min(duration_sec, end_sec), False
 
     snapped = False
     new_start = start_sec
-    prior_cuts = [c for c in shot_cuts if start_sec - max_snap_sec <= c <= start_sec + 0.5]
+    prior_cuts = [c for c in shot_cuts if start_sec - max_snap_sec <= c <= start_sec]
     if prior_cuts:
         new_start = prior_cuts[-1]
         snapped = True
 
     new_end = end_sec
-    next_cuts = [c for c in shot_cuts if end_sec - 0.5 <= c <= end_sec + max_snap_sec]
+    next_cuts = [c for c in shot_cuts if end_sec <= c <= end_sec + max_snap_sec]
     if next_cuts:
         new_end = next_cuts[0]
         snapped = True
@@ -521,45 +583,33 @@ def snap_interval_to_shots(
 def detect_visual_scenes(
     video_path: Path,
     probe: MediaProbe,
-    work_dir: Path,
+    frames: list[tuple[float, Path]],
     settings: Settings,
     media_id_safe: str,
     advisory: AdvisorySummary | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
-) -> tuple[list[VisualInterval], bool, str, str]:
-    """Run Stage 1B visual detection.
+) -> tuple[list[VisualInterval], str, list[str]]:
+    """Run Stage 1B visual detection on sampled frames.
 
-    Always scans: IMDb's crowd-voted "None" (or a mis-scraped one) is not proof a film is clean.
-    Returns (intervals, scan_skipped, skip_reason, detector_version).
+    Always scans: IMDb's crowd-voted "None" (or a mis-scraped one) is not proof a film is clean. Raises when
+    a detector could not run, for the same reason. Returns (intervals, detector_version, warnings).
     """
-    frames_dir = work_dir / "frames_coarse"
-    if progress_cb:
-        progress_cb(0.05, "Extracting keyframes for visual scan")
-    frames = sample_video_frames(video_path, frames_dir, fps=settings.visual_sample_fps, width=512)
     if not frames:
-        return [], False, "", "no-frames"
+        raise RuntimeError("no frames could be read from the video")
 
-    detections: list[FrameDetection] = []
-    detector_ver = "vlm-coarse"
-
-    try:
-        detections, detector_ver = run_nudenet_scan(
-            frames,
-            threshold=settings.nudenet_threshold,
-            progress_cb=progress_cb,
-        )
-    except ImportError:
-        log.warning("NudeNet not installed; visual detector will only run VLM coarse sweeps if enabled")
-    except Exception as exc:
-        log.warning("NudeNet scan failed: %s", exc)
-
+    detections, detector_ver = run_nudenet_scan(
+        frames, threshold=settings.nudenet_threshold, progress_cb=progress_cb
+    )
     clusters = cluster_frame_detections(detections, merge_gap_sec=8.0)
 
     # NudeNet only fires on exposed skin (and misfires on costumes/fights), so clothed, under-the-sheets
     # or montage sex scenes are found by sweeping the whole film with the VLM regardless of NudeNet.
     sweep_hits: list[SceneHit] = []
+    unreadable: list[float] = []
     if settings.vlm_enabled:
-        sweep_hits = sweep_scenes_with_vlm(frames, settings, advisory=advisory, progress_cb=progress_cb)
+        sweep_hits = sweep_scenes_with_vlm(
+            frames, settings, advisory=advisory, progress_cb=progress_cb, unreadable=unreadable
+        )
         detector_ver = f"{detector_ver}+vlm-sweep"
     vlm_sweep_intervals: list[VisualInterval] = []
     for hit in sweep_hits:
@@ -579,32 +629,38 @@ def detect_visual_scenes(
             )
         )
 
+    warnings = (
+        [
+            f"{len(unreadable)} short moment(s) could not be checked, the first at {format_timestamp(unreadable[0])[:8]}."
+        ]
+        if unreadable
+        else []
+    )
     if not clusters and not vlm_sweep_intervals:
-        return [], False, "", detector_ver
+        return [], detector_ver, warnings
 
     if progress_cb:
         progress_cb(0.75, "Verifying candidate scenes with VLM and snapping to shot cuts")
 
     intervals: list[VisualInterval] = []
-    frame_lookup = frames
-    for idx, cl in enumerate(clusters):
+    # ~8 s of context each side, so one ambiguous frame isn't judged in isolation
+    context = [
+        [(ts, fp) for ts, fp in frames if cl[0].timestamp_sec - 9.5 <= ts <= cl[-1].timestamp_sec + 9.5]
+        for cl in clusters
+    ]
+    verdicts = _verify_windows(
+        context, settings, advisory, must_include=[{d.timestamp_sec for d in cl} for cl in clusters]
+    )
+    for idx, (cl, verdict) in enumerate(zip(clusters, verdicts)):
         raw_start = max(0.0, cl[0].timestamp_sec - 1.5)
         raw_end = min(probe.duration_sec, cl[-1].timestamp_sec + 1.5)
         peak_score = max(d.nudenet_score for d in cl)
         all_labels = sorted({lbl for d in cl for lbl in d.labels})
         has_exposed = any(lbl in EXPOSED_CLASSES for lbl in all_labels)
 
-        # Pull surrounding context frames for VLM verification
-        # ~16 s of surrounding context so one ambiguous frame isn't judged in isolation
-        win_frames = [(ts, fp) for ts, fp in frame_lookup if raw_start - 8.0 <= ts <= raw_end + 8.0]
-        verdict = verify_window_with_vlm(
-            win_frames or [(d.timestamp_sec, d.frame_path) for d in cl],
-            settings,
-            advisory=advisory,
-            must_include={d.timestamp_sec for d in cl},
-        )
-
-        if verdict:
+        # A hesitant "nothing here" does not clear bare skin NudeNet saw
+        unsure = verdict and verdict[0] == VisualCategory.FALSE_POSITIVE and verdict[1] < MIN_SWEEP_CONFIDENCE
+        if verdict and not (unsure and has_exposed):
             cat, conf, desc = verdict
             vlm_verified = True
         else:
@@ -654,4 +710,4 @@ def detect_visual_scenes(
     intervals.sort(key=lambda iv: iv.start_sec)
     if settings.vlm_enabled:
         detector_ver = f"{detector_ver}+{settings.vlm_model}"
-    return intervals, False, "", detector_ver
+    return intervals, detector_ver, warnings

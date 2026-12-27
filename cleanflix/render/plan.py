@@ -56,6 +56,10 @@ def _compute_keep_segments(
     return keeps
 
 
+# When words run together, the mute that removes the most sound wins
+_MUTE_STRENGTH = [AudioAction.MUTE_CENTER, AudioAction.MUTE_VOCAL, AudioAction.MUTE_HARD]
+
+
 def _merge_mute_windows(windows: list[MuteWindow], merge_gap_sec: float = 0.08) -> list[MuteWindow]:
     if not windows:
         return []
@@ -65,6 +69,8 @@ def _merge_mute_windows(windows: list[MuteWindow], merge_gap_sec: float = 0.08) 
         prev = merged[-1]
         if w.start_sec <= prev.end_sec + merge_gap_sec:
             prev.end_sec = max(prev.end_sec, w.end_sec)
+            prev.action = max(prev.action, w.action, key=_MUTE_STRENGTH.index)
+            prev.source_ids.extend(i for i in w.source_ids if i not in prev.source_ids)
             if w.word not in prev.word:
                 prev.word = f"{prev.word} / {w.word}"
         else:
@@ -184,7 +190,7 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
                     action=action,
                     word=hit.word,
                     category=hit.category,
-                    source_id=hit.id,
+                    source_ids=[hit.id],
                 )
             )
 
@@ -199,5 +205,16 @@ def compile_render_plan(manifest: FilterManifest, profile: FilterProfile) -> Ren
         keep_segments=keep_segments,
         mute_windows=mutes,
         total_removed_sec=total_removed,
-        total_muted_count=len(mutes),
+        total_muted_count=len({i for m in mutes for i in m.source_ids}),
     )
+
+
+def count_changes(published: RenderPlan, current: RenderPlan) -> int:
+    """How many words and scenes would differ if the published copy were made again from the current plan."""
+
+    def edits(plan: RenderPlan) -> dict[tuple[str, ...], tuple]:
+        mutes = {(i,): (w.action,) for w in plan.mute_windows for i in w.source_ids}
+        return mutes | {tuple(s.source_ids): (s.start_sec, s.end_sec) for s in plan.skip_intervals}
+
+    old, new = edits(published), edits(current)
+    return sum(old.get(key) != new.get(key) for key in old.keys() | new.keys())

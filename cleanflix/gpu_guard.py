@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,11 +23,13 @@ class GpuStatus:
 
 
 def query_gpu_memory() -> tuple[bool, str, int, int, int]:
-    """Query local NVIDIA GPU via nvidia-smi."""
+    """Query the GPU CUDA will use via nvidia-smi, which itself ignores CUDA_VISIBLE_DEVICES."""
+    device = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
     try:
         res = subprocess.run(
             [
                 "nvidia-smi",
+                *(["-i", device] if device.startswith("GPU-") else []),
                 "--query-gpu=name,memory.total,memory.used,memory.free",
                 "--format=csv,noheader,nounits",
             ],

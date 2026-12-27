@@ -161,7 +161,7 @@ def test_compile_render_plan_merges_skips_drops_swallowed_mutes_and_honors_overr
     assert plan.keep_segments == [(0.0, 29.75), (48.25, 120.0)]
 
     # Only a1 and overridden a5 should be muted
-    muted_ids = [m.source_id for m in plan.mute_windows]
+    muted_ids = [i for m in plan.mute_windows for i in m.source_ids]
     assert muted_ids == ["a1", "a5"]
 
 
@@ -285,7 +285,7 @@ def test_worker_start_requeues_jobs_orphaned_by_a_restart(tmp_path) -> None:
     statuses = [JobStatus.DETECTING, JobStatus.RENDERING, JobStatus.COMPLETED, JobStatus.CANCELLED]
     for st in statuses:
         db.create_job(
-            JobRecord(id=st.value, media_id="m", media_kind=MediaKind.MOVIE, display_name="M", status=st)
+            JobRecord(id=st.value, media_id=st.value, media_kind=MediaKind.MOVIE, display_name="M", status=st)
         )
     worker = CleanFlixWorker(db, Settings(data_dir=tmp_path), poll_interval_sec=60)
     worker.process_one = lambda: False  # Only exercise startup recovery

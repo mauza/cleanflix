@@ -1,6 +1,6 @@
 [project]
 name = "cleanflix"
-version = "0.4.2"
+version = "0.5.0"
 description = "Self-hosted VidAngel-style content filter for Plex Movies and TV Shows"
 requires-python = ">=3.12"
 dependencies = [
@@ -20,16 +20,18 @@ ml = [
   "nvidia-cublas-cu12>=12.4",
   "nvidia-cudnn-cu12>=9.1",
   "nudenet>=3.4.2",
+  "onnxruntime-gpu==1.26.*",
   "smartcut>=1.2.0",
   "torch==2.11.*",
   "torchaudio==2.11.*",
   "transformers==5.27.*",
 ]
-audio-sep = [
-  "audio-separator>=0.24.0",
-]
 
 # CUDA 12.8 torch: same cuBLAS/cuDNN generation as CTranslate2 (faster-whisper)
+[tool.uv]
+# nudenet and faster-whisper ask for the CPU build, which would overwrite the GPU one; 1.26 is the last on CUDA 12
+override-dependencies = ["onnxruntime ; sys_platform == 'never'"]
+
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
 torchaudio = { index = "pytorch-cu128" }

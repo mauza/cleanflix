@@ -16,14 +16,46 @@ from cleanflix.models import (
     FilterManifest,
     FilterProfile,
     JobRecord,
+    JobStage,
     JobStatus,
     JobType,
     MediaKind,
+    RenderPlan,
     UserOverride,
 )
 
 # Requeues allowed after a job was interrupted by a restart; the next interruption fails it
 MAX_INTERRUPTIONS = 2
+
+
+def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
+    """Point the user's decisions at the same words and scenes in a new scan, whose ids all differ."""
+    targets: dict[str, str] = {}
+    for hit in old.audio_hits:
+        near = [
+            (abs(h.start_sec - hit.start_sec), h.id)
+            for h in new.audio_hits
+            if h.matched_term == hit.matched_term and abs(h.start_sec - hit.start_sec) <= 1.5
+        ]
+        if near:
+            targets[hit.id] = min(near)[1]
+    for scene in old.visual_intervals:
+        for v in new.visual_intervals:
+            if min(v.end_sec, scene.end_sec) - max(v.start_sec, scene.start_sec) > 0:
+                targets.setdefault(scene.id, v.id)
+    # Something the user asked to filter stays filtered even if the new scan no longer finds it
+    forced = {ov.target_id for ov in old.overrides if ov.force_action == "filter"} - targets.keys()
+    new.audio_hits += [h for h in old.audio_hits if h.id in forced]
+    new.visual_intervals += [v for v in old.visual_intervals if v.id in forced]
+    new.audio_hits.sort(key=lambda h: h.start_sec)
+    new.visual_intervals.sort(key=lambda v: v.start_sec)
+    targets |= {i: i for i in forced}
+    new.overrides = [
+        ov.model_copy(update={"target_id": targets[ov.target_id]})
+        for ov in old.overrides
+        if ov.target_id in targets
+    ]
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS profiles (
@@ -60,6 +92,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     output_path TEXT,
     force_now INTEGER NOT NULL DEFAULT 0,
     interruptions INTEGER NOT NULL DEFAULT 0,
+    stage_started_json TEXT NOT NULL DEFAULT '{}',
+    finished_at TEXT,
     payload_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -94,6 +128,9 @@ class CleanFlixDB:
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
             if "interruptions" not in job_columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0")
+            if "finished_at" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN stage_started_json TEXT NOT NULL DEFAULT '{}'")
+                conn.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
         # Ensure default profile exists
         default = self.get_profile("default")
         if default is None:
@@ -160,12 +197,6 @@ class CleanFlixDB:
     # ---- Manifests ----
 
     def save_manifest(self, manifest: FilterManifest) -> FilterManifest:
-        existing = self.get_manifest(manifest.media.media_id)
-        if existing and existing.overrides and not manifest.overrides:
-            # Preserve prior user overrides on re-detection if target IDs still match
-            valid_ids = {h.id for h in manifest.audio_hits} | {v.id for v in manifest.visual_intervals}
-            manifest.overrides = [ov for ov in existing.overrides if ov.target_id in valid_ids]
-
         now = datetime.now(UTC)
         manifest.updated_at = now
         with self._connect() as conn:
@@ -201,6 +232,13 @@ class CleanFlixDB:
             )
         return manifest
 
+    def save_new_scan(self, manifest: FilterManifest) -> FilterManifest:
+        """Save a fresh scan, keeping the user's earlier Keep/Mute/Remove decisions."""
+        existing = self.get_manifest(manifest.media.media_id)
+        if existing:
+            _carry_overrides(existing, manifest)
+        return self.save_manifest(manifest)
+
     def get_manifest(self, media_id: str) -> FilterManifest | None:
         with self._connect() as conn:
             row = conn.execute("SELECT data_json FROM manifests WHERE media_id = ?", (media_id,)).fetchone()
@@ -227,11 +265,12 @@ class CleanFlixDB:
         manifest.overrides = overrides
         return self.save_manifest(manifest)
 
-    def mark_clean_output(self, media_id: str, clean_output_path: str) -> None:
+    def mark_clean_output(self, media_id: str, clean_output_path: str, plan: RenderPlan) -> None:
         manifest = self.get_manifest(media_id)
         if manifest is None:
             return
         manifest.media.clean_output_path = clean_output_path
+        manifest.published = plan
         self.save_manifest(manifest)
 
     def invalidate_by_source_path(self, source_path: str) -> int:
@@ -243,7 +282,18 @@ class CleanFlixDB:
     # ---- Jobs ----
 
     def create_job(self, job: JobRecord, payload: dict | None = None) -> JobRecord:
+        """Queue a job, or return the one already queued or scanning that will do the same work.
+
+        A running render does not count: it may have started before the decisions this one should apply.
+        """
         with self._connect() as conn:
+            same = conn.execute(
+                "SELECT * FROM jobs WHERE media_id = ? AND job_type = ? AND (status IN ('queued', 'waiting_gpu') "
+                "OR (status IN ('detecting', 'rendering', 'publishing') AND job_type != 'render_only'))",
+                (job.media_id, job.job_type.value),
+            ).fetchone()
+            if same:
+                return self._row_to_job(same)
             conn.execute(
                 """
                 INSERT INTO jobs (
@@ -287,6 +337,9 @@ class CleanFlixDB:
             error=r["error"],
             output_path=r["output_path"],
             force_now=bool(r["force_now"]),
+            stage_started=json.loads(r["stage_started_json"]),
+            finished_at=r["finished_at"],
+            thumb_path=(json.loads(r["payload_json"] or "{}").get("media") or {}).get("thumb_path"),
             created_at=datetime.fromisoformat(r["created_at"]),
             updated_at=datetime.fromisoformat(r["updated_at"]),
         )
@@ -303,19 +356,27 @@ class CleanFlixDB:
             return None
         return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
 
-    def claim_next_queued_job(self) -> tuple[JobRecord, dict] | None:
+    def queued_jobs(self) -> list[tuple[JobRecord, dict]]:
+        """Jobs waiting to run, in the order they should."""
         with self._connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT * FROM jobs
                 WHERE status IN ('queued', 'waiting_gpu')
                 ORDER BY force_now DESC, created_at ASC
-                LIMIT 1
                 """
-            ).fetchone()
-            if not row:
-                return None
-            return self._row_to_job(row), json.loads(row["payload_json"] or "{}")
+            ).fetchall()
+        return [(self._row_to_job(r), json.loads(r["payload_json"] or "{}")) for r in rows]
+
+    def recent_stage_runs(self, limit: int = 20) -> list[tuple[JobRecord, dict]]:
+        """Finished jobs with stage times, newest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'completed' AND stage_started_json != '{}' "
+                "ORDER BY finished_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [(self._row_to_job(r), json.loads(r["payload_json"] or "{}")) for r in rows]
 
     def requeue_interrupted_jobs(self) -> tuple[list[str], list[str]]:
         """Requeue jobs a previous process was running when it died (pod restart, deploy, OOM).
@@ -348,7 +409,7 @@ class CleanFlixDB:
                 if job_type == JobType.FULL and r["status"] in (JobStatus.RENDERING, JobStatus.PUBLISHING):
                     job_type = JobType.RENDER_ONLY.value
                 conn.execute(
-                    "UPDATE jobs SET status = 'queued', job_type = ?, interruptions = ?, progress = 0, "
+                    "UPDATE jobs SET status = 'queued', job_type = ?, interruptions = ?, progress = 0, stage_started_json = '{}', "
                     "stage_message = 'Requeued after restart', updated_at = ? WHERE id = ?",
                     (job_type, interruptions, now, r["id"]),
                 )
@@ -364,12 +425,21 @@ class CleanFlixDB:
         stage_message: str | None = None,
         error: str | None = None,
         output_path: str | None = None,
-    ) -> None:
+        stage: JobStage | None = None,
+    ) -> bool:
+        """Update a job; False when it was cancelled meanwhile, which nothing may overwrite."""
+        now = datetime.now(UTC).isoformat()
         fields: list[str] = ["updated_at = ?"]
-        values: list[object] = [datetime.now(UTC).isoformat()]
+        values: list[object] = [now]
         if status is not None:
             fields.append("status = ?")
             values.append(status.value)
+            if status in {JobStatus.COMPLETED, JobStatus.FAILED}:
+                fields.append("finished_at = ?")
+                values.append(now)
+        if stage is not None:
+            fields.append(f"stage_started_json = json_set(stage_started_json, '$.{stage.value}', ?)")
+            values.append(now)
         if progress is not None:
             fields.append("progress = ?")
             values.append(round(max(0.0, min(1.0, progress)), 4))
@@ -384,14 +454,21 @@ class CleanFlixDB:
             values.append(output_path)
         values.append(job_id)
         with self._connect() as conn:
-            conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", values)
+            cur = conn.execute(
+                f"UPDATE jobs SET {', '.join(fields)} WHERE id = ? AND status != 'cancelled'", values
+            )
+        return cur.rowcount > 0
 
     def cancel_job(self, job_id: str) -> bool:
+        """Cancel a job that is waiting or working; the worker stops at its next progress update.
+
+        Not while it writes to the media server: by then the clean copy is finished.
+        """
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE jobs SET status = 'cancelled', updated_at = ?
-                WHERE id = ? AND status IN ('queued', 'waiting_gpu')
+                WHERE id = ? AND status IN ('queued', 'waiting_gpu', 'detecting', 'rendering')
                 """,
                 (datetime.now(UTC).isoformat(), job_id),
             )

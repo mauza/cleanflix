@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from cleanflix.config import Settings
 from cleanflix.detect import audio
 from cleanflix.detect.audio import SrtCue, TimedWord
@@ -95,7 +97,7 @@ def test_repeated_swears_whisper_heard_once_each_get_a_mute_with_real_timing(
         ], "f"
 
     monkeypatch.setattr(audio, "transcribe_words", fake_whisper)
-    hits, _ = audio.detect_audio_profanity(
+    hits, _, _ = audio.detect_audio_profanity(
         tmp_path / "x.mkv", _probe(), tmp_path, Settings(vlm_enabled=False), "m", generate_clips=False
     )
 
@@ -117,7 +119,7 @@ def test_inflection_mismatch_between_subtitle_and_whisper_is_one_hit(monkeypatch
             "f",
         ),
     )
-    hits, _ = audio.detect_audio_profanity(
+    hits, _, _ = audio.detect_audio_profanity(
         tmp_path / "x.mkv", _probe(), tmp_path, Settings(vlm_enabled=False), "m", generate_clips=False
     )
     assert [(h.start_sec, h.source) for h in hits] == [(5.3, "both")]
@@ -134,7 +136,7 @@ def _run(monkeypatch, tmp_path, cues, full_words, redecode_words):
             "f",
         ),
     )
-    hits, _ = audio.detect_audio_profanity(
+    hits, _, _ = audio.detect_audio_profanity(
         tmp_path / "x.mkv", _probe(), tmp_path, Settings(vlm_enabled=False), "m", generate_clips=False
     )
     return sorted(hits, key=lambda h: h.start_sec)
@@ -357,3 +359,24 @@ def test_cohere_windows_never_exceed_its_30_s_input() -> None:
         (60.0, 70.0),
         (100.0, 110.0),
     ]
+
+
+def test_failed_transcription_fails_the_scan_instead_of_passing_the_film_as_clean(
+    monkeypatch, tmp_path: Path
+) -> None:
+    def broken(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(audio, "extract_subtitle_cues", lambda *a, **k: [])
+    monkeypatch.setattr(audio, "extract_speech_wav", lambda *a, **k: None)
+    monkeypatch.setattr(audio, "transcribe_words", broken)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        audio.detect_audio_profanity(
+            tmp_path / "x.mkv", _probe(), tmp_path, Settings(vlm_enabled=False), "m", generate_clips=False
+        )
+
+
+def test_word_only_the_subtitles_have_gets_a_wide_mute(monkeypatch, tmp_path: Path) -> None:
+    # Its place inside the line is a guess that missed the real word entirely 30% of the time
+    hits = _run(monkeypatch, tmp_path, [SrtCue(10.0, 14.0, "Well now that is some shit right there")], [], [])
+    assert [(h.start_sec, h.end_sec) for h in hits] == [(11.5, 14.0)]

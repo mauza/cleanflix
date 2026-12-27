@@ -287,11 +287,7 @@ def transcribe_words(
             if not redo:
                 return words, version
             log.info("Whisper re-decodes %d chunk(s) Cohere could not transcribe as English", len(redo))
-            try:
-                extra, _ = transcribe_words_whisper(wav_path, settings, None, redo)
-            except Exception as exc:
-                log.warning("Whisper re-decode failed (%s); keeping Cohere's words", exc)
-                return words, version
+            extra, _ = transcribe_words_whisper(wav_path, settings, None, redo)
             kept = [w for w in words if not any(s <= w.start_sec < e for s, e in redo)]
             return sorted(kept + extra, key=lambda w: w.start_sec), version
     return transcribe_words_whisper(wav_path, settings, progress_cb, clip_windows)
@@ -309,12 +305,17 @@ def _split_windows(
     return out
 
 
+# Most swears every model missed sat outside the VAD's speech at its default 0.5; 0.15 heard 82% of subtitle
+# swears instead of 77%, with a third fewer extras (bench/stt/RESULTS-2026-12-27.md)
+VAD_THRESHOLD = 0.15
+
+
 def _speech_chunks(audio, sr: int) -> list[tuple[float, float]]:
-    """VAD speech packed into chunks of at most 30 s that break at pauses (Whisper's VAD and silence setting)."""
+    """VAD speech packed into chunks of at most 30 s that break at pauses."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     chunks: list[tuple[float, float]] = []
-    for seg in get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=400)):
+    for seg in get_speech_timestamps(audio, VadOptions(threshold=VAD_THRESHOLD, min_silence_duration_ms=400)):
         for s, e in _split_windows([(seg["start"] / sr, seg["end"] / sr)]):
             if chunks and e - chunks[-1][0] <= COHERE_MAX_SEC:
                 chunks[-1] = (chunks[-1][0], e)
@@ -469,6 +470,11 @@ def hits_from_words(words: list[TimedWord], matcher: ProfanityMatcher) -> list[A
     return hits
 
 
+# A word's place inside its subtitle line is a guess: +/-1 s covers the real word 94% of the time, the bare
+# guess with normal mute padding 36% (bench/stt/RESULTS-2026-12-27.md)
+SRT_GUESS_SLACK_SEC = 1.0
+
+
 def match_srt_to_whisper(
     srt_hits: list[AudioHit],
     whisper_hits: list[AudioHit],
@@ -595,12 +601,11 @@ def export_preview_clips(
     hits: list[AudioHit],
     clips_dir: Path,
     media_id_safe: str,
-    max_clips: int = 80,
 ) -> None:
     """Export tiny 3-second MP3 clips around detected profanity hits for fast UI review."""
     out_dir = clips_dir / media_id_safe
     out_dir.mkdir(parents=True, exist_ok=True)
-    for hit in hits[:max_clips]:
+    for hit in hits:
         start = max(0.0, hit.start_sec - 1.2)
         dur = min(5.0, (hit.end_sec - hit.start_sec) + 2.4)
         clip_file = out_dir / f"{hit.id}.mp3"
@@ -639,8 +644,11 @@ def detect_audio_profanity(
     use_whisper: bool = True,
     generate_clips: bool = True,
     progress_cb: Callable[[float, str], None] | None = None,
-) -> tuple[list[AudioHit], str]:
-    """Run Stage 1A audio profanity detection and return (hits, detector_version)."""
+) -> tuple[list[AudioHit], str, list[str]]:
+    """Run Stage 1A audio profanity detection and return (hits, detector_version, warnings).
+
+    Raises when the audio could not be transcribed: a film nobody listened to must not pass as clean.
+    """
     matcher = ProfanityMatcher(
         custom_block_words=custom_block_words,
         custom_allow_words=custom_allow_words,
@@ -656,41 +664,35 @@ def detect_audio_profanity(
     whisper_ran = False
 
     if use_whisper:
-        try:
-            words, version_tag = transcribe_words(wav_path, settings, progress_cb=progress_cb)
-            whisper_hits = hits_from_words(words, matcher)
-            whisper_ran = True
-        except ImportError:
-            log.warning("faster-whisper not installed; falling back to subtitle-based profanity detection")
-        except Exception as exc:
-            log.warning("Whisper transcription failed (%s); falling back to subtitles", exc)
+        words, version_tag = transcribe_words(wav_path, settings, progress_cb=progress_cb)
+        whisper_hits = hits_from_words(words, matcher)
+        whisper_ran = True
 
     # Merge Whisper + SRT hits (prefer Whisper exact word boundaries; mark corroboration as "both")
     merged: list[AudioHit] = list(whisper_hits)
     srt_only = match_srt_to_whisper(srt_hits, whisper_hits)
     if srt_only and whisper_ran:
         # Whisper's full pass missed these: re-decode just those spans without VAD to get real word times
-        try:
-            windows = _merge_windows([(max(0.0, h.start_sec - 2.0), h.end_sec + 2.0) for h in srt_only])
-            words, _ = transcribe_words(wav_path, settings, clip_windows=windows)
-            # Words the full pass already muted are not candidates for the missed ones
-            redecoded = [
-                rh
-                for rh in hits_from_words(words, matcher)
-                if not any(
-                    _same_word(wh, rh) and wh.start_sec < rh.end_sec and rh.start_sec < wh.end_sec
-                    for wh in whisper_hits
-                )
-            ]
-            still_missed = match_srt_to_whisper(srt_only, redecoded, adopt_timing=True)
-            merged += [h for h in srt_only if h not in still_missed]
-            srt_only = still_missed
-        except Exception as exc:
-            log.warning("Whisper re-decode of subtitle-only hits failed: %s", exc)
+        windows = _merge_windows([(max(0.0, h.start_sec - 2.0), h.end_sec + 2.0) for h in srt_only])
+        words, _ = transcribe_words(wav_path, settings, clip_windows=windows)
+        # Words the full pass already muted are not candidates for the missed ones
+        redecoded = [
+            rh
+            for rh in hits_from_words(words, matcher)
+            if not any(
+                _same_word(wh, rh) and wh.start_sec < rh.end_sec and rh.start_sec < wh.end_sec
+                for wh in whisper_hits
+            )
+        ]
+        still_missed = match_srt_to_whisper(srt_only, redecoded, adopt_timing=True)
+        merged += [h for h in srt_only if h not in still_missed]
+        srt_only = still_missed
     for sh in srt_only:
         if whisper_ran:
             # Keep high-severity SRT hit missed by Whisper (e.g. whispered/overlapping speech)
             sh.confidence = 0.62
+        sh.start_sec = round(max(0.0, sh.start_sec - SRT_GUESS_SLACK_SEC), 3)
+        sh.end_sec = round(sh.end_sec + SRT_GUESS_SLACK_SEC, 3)
         merged.append(sh)
 
     merged.sort(key=lambda h: h.start_sec)
@@ -699,4 +701,5 @@ def detect_audio_profanity(
     if generate_clips and merged:
         export_preview_clips(wav_path, merged, settings.clips_dir, media_id_safe)
 
-    return merged, version_tag
+    warnings = [] if srt_cues else ["No subtitles to check against, so a few words may be missed."]
+    return merged, version_tag, warnings

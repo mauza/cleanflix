@@ -162,7 +162,9 @@ class FilterManifest(BaseModel):
     overrides: list[UserOverride] = Field(default_factory=list)
     visual_scan_skipped: bool = False
     visual_scan_skip_reason: str = ""
+    warnings: list[str] = Field(default_factory=list)  # Limits of this scan, in words for the reviewer
     detector_versions: dict[str, str] = Field(default_factory=dict)
+    published: RenderPlan | None = None  # What the clean copy in Plex was made from
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -222,7 +224,7 @@ class MuteWindow(BaseModel):
     action: AudioAction
     word: str
     category: ProfanityCategory
-    source_id: str
+    source_ids: list[str]
 
 
 class SkipInterval(BaseModel):
@@ -263,6 +265,13 @@ class JobType(StrEnum):
     RENDER_ONLY = "render_only"
 
 
+class JobStage(StrEnum):
+    COPY = "copy"
+    CHECK = "check"
+    MAKE = "make"
+    SEND = "send"
+
+
 class JobRecord(BaseModel):
     id: str
     media_id: str
@@ -276,5 +285,9 @@ class JobRecord(BaseModel):
     error: str | None = None
     output_path: str | None = None
     force_now: bool = False  # Bypass overnight schedule
+    stage_started: dict[JobStage, datetime] = Field(default_factory=dict)  # In the order the stages ran
+    finished_at: datetime | None = None
+    eta_sec: float | None = None  # Filled in for the API
+    thumb_path: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
