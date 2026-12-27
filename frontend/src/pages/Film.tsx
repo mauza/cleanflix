@@ -438,6 +438,8 @@ function Timeline(props: { duration: number; scenes: Scene[]; hits: (AudioHit & 
 function SceneRow({ scene, onChange }: { scene: Scene; onChange: (change: Partial<UserOverride>) => void }) {
   const [adjusting, setAdjusting] = useState(false);
   const picture = scene.parts.find((p) => p.thumbnail_path)?.thumbnail_path;
+  // The surest detection explains the scene best
+  const reason = [...scene.parts].sort((a, b) => b.confidence - a.confidence).find((p) => p.vlm_description);
   const labels = [...new Set(scene.parts.map((p) => SCENE_LABELS[p.category].label))];
   const move = (edge: "start" | "end", by: number) => {
     const start = Math.max(0, scene.start + (edge === "start" ? by : 0));
@@ -452,7 +454,7 @@ function SceneRow({ scene, onChange }: { scene: Scene; onChange: (change: Partia
         <span className="muted">
           {timecode(scene.start)} to {timecode(scene.end)} · {Math.round(scene.end - scene.start)} s
         </span>
-        <span className="description">{scene.parts.find((p) => p.vlm_description)?.vlm_description}</span>
+        <span className="description">{reason?.vlm_description}</span>
       </span>
       <span className="row-actions">
         <Segmented

@@ -232,6 +232,12 @@ def test_an_adjusted_cut_does_not_leave_newly_found_footage_in(setup) -> None:
     saved = db.save_new_scan(FilterManifest(media=MEDIA, visual_intervals=[_scene("n", 100.5, 190)]))
     (skip,) = compile_render_plan(saved, FilterProfile()).skip_intervals
     assert skip.start_sec == 102.0 and skip.end_sec >= 190
+    # A cut the user made longer than the scene stays that long
+    wider = [cut.model_copy(update={"target_id": "n", "start_sec": 80.0, "end_sec": 220.0})]
+    db.update_overrides(MEDIA.media_id, wider, saved.created_at)
+    saved = db.save_new_scan(FilterManifest(media=MEDIA, visual_intervals=[_scene("m", 95, 205)]))
+    (skip,) = compile_render_plan(saved, FilterProfile()).skip_intervals
+    assert (skip.start_sec, skip.end_sec) == (80.0, 220.0)
 
 
 def test_first_edit_of_an_older_clean_copy_counts_as_a_change(setup) -> None:

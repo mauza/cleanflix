@@ -211,17 +211,20 @@ def test_subtitle_scrub_and_resync() -> None:
 
     # Phrases too; and a word that is cut with its scene was not kept, though its line starts before the cut
     cues = [
-        SrtCue(start_sec=2.0, end_sec=4.0, text="Oh, my God! Damn."),
+        SrtCue(start_sec=2.0, end_sec=4.0, text="Oh, my God! Damn. For God\u2019s sake!"),
         SrtCue(start_sec=9.0, end_sec=12.0, text="Come here, fuck yes"),
     ]
     out = transform_subtitles(
         cues,
         skips,
         FilterProfile(audio_rules={ProfanityCategory.F_WORD: AudioAction.MUTE_VOCAL}),
-        muted=[hit(2.1, "oh my god", ProfanityCategory.BLASPHEMY)],
+        muted=[
+            hit(2.1, "oh my god", ProfanityCategory.BLASPHEMY),
+            hit(3.0, "for god's sake", ProfanityCategory.BLASPHEMY),
+        ],
         kept=[hit(11.5, "fuck", ProfanityCategory.F_WORD)],
     )
-    assert [c.text for c in out] == ["O*********! Damn.", "Come here, f*** yes"]
+    assert [c.text for c in out] == ["O*********! Damn. F*************!", "Come here, f*** yes"]
 
 
 def test_mcf_roundtrip_and_offset() -> None:

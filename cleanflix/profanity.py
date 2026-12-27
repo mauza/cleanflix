@@ -342,12 +342,12 @@ class ProfanityMatcher:
             return text
 
         def phrase(parts: Iterable[str]) -> str:
-            return r"[\s,.!?;:\-]+".join(re.escape(p) for p in parts)
+            return r"[\s,.!?;:\-]+".join(re.escape(p).replace("'", "['\u2019]") for p in parts)
 
         terms: list[str] = [phrase(term.split()) for term in also]
         for term, cat in self.single_terms.items():
             if cat in active_categories:
-                terms.append(re.escape(term))
+                terms.append(phrase([term]))
         for parts, cat in self.phrase_terms.items():
             if cat in active_categories:
                 terms.append(phrase(parts))

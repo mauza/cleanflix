@@ -57,13 +57,15 @@ def _carry_overrides(old: FilterManifest, new: FilterManifest) -> None:
             continue
         seen = old.visual_intervals[was]
         ov = decided[seen.id]
-        if ov.force_action == "keep" and overlap < 0.5 * (v.end_sec - v.start_sec):
+        if ov.force_action == "keep" and overlap < 0.5 * (v.end_sec - v.start_sec) - 0.01:
             continue
-        # An adjusted edge does not hold when the scene now reaches past what the user saw
-        moved = {"start_sec": v.start_sec < seen.start_sec - 1.0, "end_sec": v.end_sec > seen.end_sec + 1.0}
-        scenes.append(
-            ov.model_copy(update={"target_id": v.id} | {edge: None for edge in moved if moved[edge]})
-        )
+        carried = ov.model_copy(update={"target_id": v.id})
+        # An adjusted edge does not hold when the scene now reaches past both it and what the user saw
+        if ov.start_sec is not None and v.start_sec < min(seen.start_sec - 1.0, ov.start_sec):
+            carried.start_sec = None
+        if ov.end_sec is not None and v.end_sec > max(seen.end_sec + 1.0, ov.end_sec):
+            carried.end_sec = None
+        scenes.append(carried)
         targets[seen.id] = v.id
     # Something the user asked to filter stays filtered even if the new scan no longer finds it
     forced = {ov.target_id for ov in old.overrides if ov.force_action == "filter"} - targets.keys()

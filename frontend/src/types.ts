@@ -78,6 +78,7 @@ export interface VisualInterval {
   start_sec: number;
   end_sec: number;
   category: VisualCategory;
+  confidence: number;
   vlm_description: string;
   thumbnail_path?: string | null;
 }
